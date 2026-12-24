@@ -1,0 +1,21 @@
+[package]
+name = "aac-tracer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "An AAC audio decoder in pure Rust, with no dependencies and no unsafe code."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Xzpy909/aac-tracer"
+keywords = ["aac", "audio", "decoder", "codec", "adts"]
+categories = ["multimedia::audio", "encoding"]
+exclude = [".github", "assets", "CLAUDE.md"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[profile.dev]
+opt-level = 2
+
+[profile.test]
+opt-level = 2
