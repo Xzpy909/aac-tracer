@@ -1,0 +1,255 @@
+//! The part of a packet with the high frequencies of an element.
+
+use super::bands::{Bands, Header, NOISE_BANDS};
+use super::grid::Grid;
+use crate::bits::BitReader;
+use crate::error::Result;
+use crate::subbands::BANDS;
+use crate::tables::trees::{self, Tree};
+
+/// What a channel needs from the block before to read the next one.
+#[derive(Clone)]
+pub(crate) struct Previous {
+    /// The last levels, for the fine bands.
+    levels: [i32; BANDS],
+    noise: [i32; NOISE_BANDS],
+}
+
+impl Previous {
+    pub fn new() -> Self {
+        Previous { levels: [0; BANDS], noise: [0; NOISE_BANDS] }
+    }
+}
+
+/// The high frequencies of a channel for one block.
+pub(crate) struct Side {
+    pub grid: Grid,
+    /// The energy in each band, for each envelope.
+    pub energies: Vec<Vec<f32>>,
+    /// How much of the energy is noise, for each part and band. It is relative to the rest.
+    pub noise: Vec<Vec<f32>>,
+    /// How much the copied bands should lose their tones, from 0 to 3, for each noise band.
+    pub whitening: Vec<u8>,
+    /// Which fine bands get a tone.
+    pub tones: Vec<bool>,
+}
+
+/// The numbers of a channel in the form they have in the stream.
+struct Numbers {
+    /// Whether the steps are 3 dB, not 1.5 dB.
+    coarse: bool,
+    levels: Vec<Vec<i32>>,
+    noise: Vec<Vec<i32>>,
+}
+
+/// Which numbers are given relative to the ones before in time, not to the next lower band.
+struct Directions {
+    levels: Vec<bool>,
+    noise: Vec<bool>,
+}
+
+/// The balance of a pair is stored with an offset, so that it is never below 0.
+const CENTER: i32 = 12;
+
+/// Reads the data of a single channel, or of a pair if `previous` has two.
+pub(crate) fn read_sides(
+    bits: &mut BitReader,
+    header: &Header,
+    bands: &Bands,
+    previous: &mut [Previous],
+) -> Result<Vec<Side>> {
+    let pair = previous.len() == 2;
+    if bits.flag()? {
+        bits.skip(4 * previous.len())?;
+    }
+    let shared = pair && bits.flag()?;
+    let mut grids = vec![Grid::read(bits)?];
+    if shared {
+        grids.push(grids[0].clone());
+    } else if pair {
+        grids.push(Grid::read(bits)?);
+    }
+    let mut directions = Vec::new();
+    for grid in &grids {
+        let mut read = |count| (0..count).map(|_| bits.flag()).collect::<Result<Vec<_>>>();
+        let levels = read(grid.envelopes())?;
+        directions.push(Directions { levels, noise: read(grid.noise_borders.len() - 1)? });
+    }
+    let mut whitening: Vec<Vec<u8>> = Vec::new();
+    for i in 0..grids.len() {
+        if i == 1 && shared {
+            whitening.push(whitening[0].clone());
+        } else {
+            let modes = (1..bands.noise.len()).map(|_| Ok(bits.bits(2)? as u8));
+            whitening.push(modes.collect::<Result<Vec<_>>>()?);
+        }
+    }
+
+    let mut numbers: Vec<Numbers> = grids
+        .iter()
+        .map(|grid| Numbers {
+            coarse: header.coarse && !grid.plain,
+            levels: Vec::new(),
+            noise: Vec::new(),
+        })
+        .collect();
+    // Levels are read before noise. When the channels share their data, that is so for each one.
+    let order: &[(usize, bool)] = match (pair, shared) {
+        (false, _) => &[(0, false), (0, true)],
+        (true, false) => &[(0, false), (1, false), (0, true), (1, true)],
+        (true, true) => &[(0, false), (0, true), (1, false), (1, true)],
+    };
+    for &(i, noise) in order {
+        let balance = shared && i == 1;
+        let (previous, directions) = (&mut previous[i], &directions[i]);
+        if noise {
+            numbers[i].noise =
+                read_noise(bits, bands.noise.len() - 1, balance, directions, &mut previous.noise)?;
+        } else {
+            let coarse = numbers[i].coarse;
+            numbers[i].levels = read_levels(
+                bits,
+                &grids[i],
+                bands,
+                coarse,
+                balance,
+                directions,
+                &mut previous.levels,
+            )?;
+        }
+    }
+
+    let mut tones = Vec::new();
+    for _ in 0..grids.len() {
+        let count = bands.fine.len() - 1;
+        tones.push(if bits.flag()? {
+            (0..count).map(|_| bits.flag()).collect::<Result<Vec<_>>>()?
+        } else {
+            vec![false; count]
+        });
+    }
+
+    let values = if shared { split_pair(&numbers) } else { numbers.iter().map(alone).collect() };
+    let parts = grids.into_iter().zip(whitening).zip(tones).zip(values);
+    Ok(parts
+        .map(|(((grid, whitening), tones), (energies, noise))| Side {
+            grid,
+            energies,
+            noise,
+            whitening,
+            tones,
+        })
+        .collect())
+}
+
+fn read_levels(
+    bits: &mut BitReader,
+    grid: &Grid,
+    bands: &Bands,
+    coarse: bool,
+    balance: bool,
+    directions: &Directions,
+    previous: &mut [i32; BANDS],
+) -> Result<Vec<Vec<i32>>> {
+    let (in_time, in_frequency): (&Tree, &Tree) = match (balance, coarse) {
+        (false, false) => (trees::LEVEL_TIME, trees::LEVEL_FREQUENCY),
+        (false, true) => (trees::COARSE_LEVEL_TIME, trees::COARSE_LEVEL_FREQUENCY),
+        (true, false) => (trees::BALANCE_TIME, trees::BALANCE_FREQUENCY),
+        (true, true) => (trees::COARSE_BALANCE_TIME, trees::COARSE_BALANCE_FREQUENCY),
+    };
+    let first_bits = 7 - u32::from(coarse) - u32::from(balance);
+    let step = 1 + i32::from(balance);
+    let mut envelopes = Vec::with_capacity(grid.envelopes());
+    for (&fine, &from_time) in grid.fine.iter().zip(&directions.levels) {
+        let borders = bands.levels(fine);
+        let mut levels: Vec<i32> = Vec::with_capacity(borders.len() - 1);
+        // The position of the band in the fine bands
+        let mut position = 0;
+        for band in borders.windows(2) {
+            let level = if from_time {
+                previous[position] + step * bits.number(in_time)?
+            } else {
+                match levels.last() {
+                    None => step * bits.bits(first_bits)? as i32,
+                    Some(below) => below + step * bits.number(in_frequency)?,
+                }
+            };
+            // Only damaged data can have more.
+            let level = level.clamp(0, 127);
+            levels.push(level);
+            while bands.fine[position] < band[1] {
+                previous[position] = level;
+                position += 1;
+            }
+        }
+        envelopes.push(levels);
+    }
+    Ok(envelopes)
+}
+
+fn read_noise(
+    bits: &mut BitReader,
+    bands: usize,
+    balance: bool,
+    directions: &Directions,
+    previous: &mut [i32; NOISE_BANDS],
+) -> Result<Vec<Vec<i32>>> {
+    let (in_time, in_frequency) = if balance {
+        (trees::NOISE_BALANCE_TIME, trees::COARSE_BALANCE_FREQUENCY)
+    } else {
+        (trees::NOISE_LEVEL_TIME, trees::COARSE_LEVEL_FREQUENCY)
+    };
+    let step = 1 + i32::from(balance);
+    let mut parts = Vec::with_capacity(directions.noise.len());
+    for &from_time in &directions.noise {
+        for i in 0..bands {
+            let level = if from_time {
+                previous[i] + step * bits.number(in_time)?
+            } else if i == 0 {
+                step * bits.bits(5)? as i32
+            } else {
+                previous[i - 1] + step * bits.number(in_frequency)?
+            };
+            previous[i] = level.clamp(0, 63);
+        }
+        parts.push(previous[..bands].to_vec());
+    }
+    Ok(parts)
+}
+
+type Values = (Vec<Vec<f32>>, Vec<Vec<f32>>);
+
+/// The energies and the noise of a channel that has its own data.
+fn alone(numbers: &Numbers) -> Values {
+    let per_step = if numbers.coarse { 1.0 } else { 0.5 };
+    let convert = |lists: &[Vec<i32>], value: &dyn Fn(f32) -> f32| {
+        lists.iter().map(|list| list.iter().map(|&n| value(n as f32)).collect()).collect()
+    };
+    (
+        convert(&numbers.levels, &|level| (level * per_step + 6.0).exp2()),
+        convert(&numbers.noise, &|level| (6.0 - level).exp2()),
+    )
+}
+
+/// The same for two channels that have their sum and their balance.
+fn split_pair(numbers: &[Numbers]) -> Vec<Values> {
+    let per_step = if numbers[0].coarse { 1.0 } else { 0.5 };
+    let (sums, balances) = (alone(&numbers[0]), &numbers[1]);
+    let split = |sums: &[Vec<f32>], balances: &[Vec<i32>], per_step: f32, sign: f32| {
+        let lists = sums.iter().zip(balances).map(|(sums, balances)| {
+            let values = sums.iter().zip(balances).map(|(&sum, &balance)| {
+                let offset = balance as f32 * per_step - CENTER as f32;
+                2.0 * sum / (1.0 + (sign * offset).exp2())
+            });
+            values.collect()
+        });
+        lists.collect()
+    };
+    let side = |sign| {
+        (
+            split(&sums.0, &balances.levels, per_step, sign),
+            split(&sums.1, &balances.noise, 1.0, sign),
+        )
+    };
+    vec![side(-1.0), side(1.0)]
+}
