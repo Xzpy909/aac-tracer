@@ -12,6 +12,7 @@ pub(crate) struct BitReader<'a> {
     position: usize,
 }
 
+const NO_CODE: DecodeError = DecodeError::Invalid("a code does not exist");
 const TOO_SHORT: DecodeError = DecodeError::Invalid("a packet ends too early");
 
 impl<'a> BitReader<'a> {
@@ -19,20 +20,43 @@ impl<'a> BitReader<'a> {
         BitReader { data, position: 0 }
     }
 
+    /// The next bits, from the highest one down. At least 57 are filled. After the end of the data
+    /// they are 0.
+    #[inline]
+    fn ahead(&self) -> u64 {
+        let start = self.position / 8;
+        let bytes = match self.data.get(start..start + 8) {
+            Some(bytes) => bytes.try_into().unwrap(),
+            None => {
+                let rest = self.data.get(start..).unwrap_or(&[]);
+                std::array::from_fn(|i| rest.get(i).copied().unwrap_or(0))
+            }
+        };
+        u64::from_be_bytes(bytes) << (self.position % 8)
+    }
+
+    #[inline]
+    fn advance(&mut self, bits: usize) -> Result<()> {
+        if bits > self.remaining() {
+            return Err(TOO_SHORT);
+        }
+        self.position += bits;
+        Ok(())
+    }
+
+    #[inline]
     pub fn flag(&mut self) -> Result<bool> {
-        let byte = self.data.get(self.position / 8).ok_or(TOO_SHORT)?;
-        let bit = byte >> (7 - self.position % 8) & 1;
-        self.position += 1;
-        Ok(bit == 1)
+        let next = self.ahead();
+        self.advance(1)?;
+        Ok(next >> 63 == 1)
     }
 
     /// An unsigned number of `count` bits, at most 32.
+    #[inline]
     pub fn bits(&mut self, count: u32) -> Result<u32> {
-        let mut value = 0;
-        for _ in 0..count {
-            value = value << 1 | u32::from(self.flag()?);
-        }
-        Ok(value)
+        let next = self.ahead();
+        self.advance(count as usize)?;
+        Ok((next >> 1 >> (63 - count)) as u32)
     }
 
     /// Like `bits`, for numbers that are used as an index or a size.
@@ -41,39 +65,44 @@ impl<'a> BitReader<'a> {
     }
 
     /// Reads a Huffman code. Gives the symbol it stands for.
-    pub fn symbol(&mut self, codes: &Codes) -> Result<usize> {
-        // The codes of one length follow each other, and `first` is the smallest of them.
-        let (mut code, mut first, mut index) = (0, 0, 0);
-        for &count in codes.counts {
-            code = code << 1 | usize::from(self.flag()?);
-            let count = usize::from(count);
-            if code < first + count {
-                return Ok(usize::from(codes.symbols[index + code - first]));
-            }
-            first = (first + count) << 1;
-            index += count;
-        }
-        Err(DecodeError::Invalid("a code does not exist"))
+    #[inline]
+    pub fn symbol(&mut self, book: &Book) -> Result<usize> {
+        let next = self.ahead();
+        let (symbol, length) = book.find(next).ok_or(NO_CODE)?;
+        self.advance(length)?;
+        Ok(symbol)
+    }
+
+    /// Reads a Huffman code, and then a sign for each of the numbers in `signs` that is not 0.
+    /// The highest of the bits that come back is the first sign.
+    #[inline]
+    pub fn symbol_and_signs(&mut self, book: &Book, signs: &[u8]) -> Result<(usize, u64)> {
+        let next = self.ahead();
+        let (symbol, length) = book.find(next).ok_or(NO_CODE)?;
+        self.advance(length + usize::from(signs[symbol]))?;
+        Ok((symbol, next << length))
     }
 
     /// Reads a Huffman code for a number with a sign.
     pub fn number(&mut self, tree: &Tree) -> Result<i32> {
-        let mut row = 0;
+        let next = self.ahead();
+        let (mut row, mut length) = (0, 0);
         loop {
-            let next = i32::from(tree[row][usize::from(self.flag()?)]);
-            match usize::try_from(next) {
-                Ok(next) => row = next,
-                Err(_) => return Ok(next + 64),
+            let entry = i32::from(tree[row][(next << length >> 63) as usize]);
+            length += 1;
+            match usize::try_from(entry) {
+                Ok(entry) => row = entry,
+                Err(_) => {
+                    self.advance(length)?;
+                    return Ok(entry + 64);
+                }
             }
         }
     }
 
+    #[inline]
     pub fn skip(&mut self, bits: usize) -> Result<()> {
-        if bits > self.remaining() {
-            return Err(TOO_SHORT);
-        }
-        self.position += bits;
-        Ok(())
+        self.advance(bits)
     }
 
     /// How many bits are left.
@@ -84,6 +113,58 @@ impl<'a> BitReader<'a> {
     /// Moves on to the next byte boundary.
     pub fn align(&mut self) {
         self.position = self.position.next_multiple_of(8);
+    }
+}
+
+/// Huffman codes with a table that finds the short ones at once.
+pub(crate) struct Book {
+    codes: Codes,
+    /// For all numbers of `FAST` bits: the symbol of the code they start with, times 16, plus the
+    /// length of the code. It is 0 when the code is longer.
+    fast: [u16; 1 << FAST],
+}
+
+const FAST: usize = 9;
+
+impl Book {
+    pub const fn new(codes: Codes) -> Self {
+        let mut fast = [0; 1 << FAST];
+        // The codes are in the order of their size, so they fill the table from the start.
+        let (mut position, mut index, mut length) = (0, 0, 1);
+        while length <= FAST && length <= codes.counts.len() {
+            let mut left = codes.counts[length - 1];
+            while left > 0 {
+                let end = position + (1 << (FAST - length));
+                while position < end {
+                    fast[position] = codes.symbols[index] << 4 | length as u16;
+                    position += 1;
+                }
+                index += 1;
+                left -= 1;
+            }
+            length += 1;
+        }
+        Book { codes, fast }
+    }
+
+    /// The symbol and the length of the code at the start of `next`.
+    #[inline]
+    fn find(&self, next: u64) -> Option<(usize, usize)> {
+        let entry = usize::from(self.fast[(next >> (64 - FAST)) as usize]);
+        if entry != 0 {
+            return Some((entry >> 4, entry & 15));
+        }
+        // The codes of one length follow each other, and `first` is the smallest of them.
+        let (mut first, mut index) = (0, 0);
+        for (i, &count) in self.codes.counts.iter().enumerate() {
+            let (code, count) = ((next >> (63 - i)) as usize, usize::from(count));
+            if code < first + count {
+                return Some((usize::from(self.codes.symbols[index + code - first]), i + 1));
+            }
+            first = (first + count) << 1;
+            index += count;
+        }
+        None
     }
 }
 
@@ -104,11 +185,12 @@ mod tests {
 
     #[test]
     fn codes_with_different_lengths() {
+        static BOOK: Book = Book::new(huffman::SCALE_FACTORS);
         // The one code with 1 bit, the first one with 3 bits, and the last one with 19 bits.
         let mut bits = BitReader::new(&[0b0100_1111, 0xff, 0xff, 0xff]);
-        assert_eq!(bits.symbol(&huffman::SCALE_FACTORS).unwrap(), 60);
-        assert_eq!(bits.symbol(&huffman::SCALE_FACTORS).unwrap(), 59);
+        assert_eq!(bits.symbol(&BOOK).unwrap(), 60);
+        assert_eq!(bits.symbol(&BOOK).unwrap(), 59);
         let last = *huffman::SCALE_FACTORS.symbols.last().unwrap();
-        assert_eq!(bits.symbol(&huffman::SCALE_FACTORS).unwrap(), usize::from(last));
+        assert_eq!(bits.symbol(&BOOK).unwrap(), usize::from(last));
     }
 }

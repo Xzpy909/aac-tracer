@@ -44,7 +44,7 @@ pub(crate) fn add_noise(channel: &mut Channel, noise: &mut Noise) {
 
 /// Reads for which bands the channels depend on each other.
 pub(crate) fn read_mask(bits: &mut BitReader, arrangement: &Arrangement) -> Result<Vec<bool>> {
-    let count = arrangement.groups.len() * arrangement.bands;
+    let count = arrangement.group_count * arrangement.bands;
     match bits.bits(2)? {
         0 => Ok(vec![false; count]),
         1 => (0..count).map(|_| bits.flag()).collect(),

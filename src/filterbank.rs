@@ -29,8 +29,8 @@ pub(crate) enum Shape {
 }
 
 pub(crate) struct Filterbank {
-    long: Transform,
-    short: Transform,
+    long: Transform<BLOCK, { BLOCK / 2 }>,
+    short: Transform<SHORT, { SHORT / 2 }>,
     /// The rising halves of the windows, first for sine and then for Kaiser.
     long_windows: [Vec<f32>; 2],
     short_windows: [Vec<f32>; 2],
@@ -52,8 +52,8 @@ impl Overlap {
 impl Filterbank {
     pub fn new() -> Self {
         Filterbank {
-            long: Transform::new(BLOCK),
-            short: Transform::new(SHORT),
+            long: Transform::new(),
+            short: Transform::new(),
             long_windows: [sine_window(BLOCK), kaiser_window(BLOCK, 4.0)],
             short_windows: [sine_window(SHORT), kaiser_window(SHORT, 6.0)],
         }
@@ -70,58 +70,79 @@ impl Filterbank {
     ) -> Vec<f32> {
         // Where the short fade is in a half that is made for the change to short windows
         const FLAT: usize = (BLOCK - SHORT) / 2;
-        let mut samples = vec![0.0; 2 * BLOCK];
         let long_in = &self.long_windows[overlap.shape as usize];
         let long_out = &self.long_windows[shape as usize];
         let short_in = &self.short_windows[overlap.shape as usize];
         let short_out = &self.short_windows[shape as usize];
+        let mut samples = std::mem::take(&mut overlap.samples);
+        let mut rest = vec![0.0; BLOCK];
 
         if sequence == Sequence::Short {
-            let mut part = [0.0; 2 * SHORT];
+            let (mut cosines, mut sums) = ([0.0; SHORT], [0.0; BLOCK + SHORT]);
             for (i, spectrum) in spectrum.chunks_exact(SHORT).enumerate() {
-                self.short.run(spectrum, &mut part);
-                let (rise, fall) = part.split_at_mut(SHORT);
-                fade_in(rise, if i == 0 { short_in } else { short_out });
-                fade_out(fall, short_out);
-                for (sum, sample) in samples[FLAT + i * SHORT..].iter_mut().zip(&part) {
-                    *sum += sample;
-                }
+                self.short.cosines(spectrum.try_into().unwrap(), &mut cosines);
+                let (rise, fall) = sums[i * SHORT..(i + 2) * SHORT].split_at_mut(SHORT);
+                add_rise(rise, &cosines, if i == 0 { short_in } else { short_out });
+                add_fall(fall, &cosines, short_out);
             }
+            let (now, later) = sums.split_at(BLOCK - FLAT);
+            samples[FLAT..].iter_mut().zip(now).for_each(|(sample, sum)| *sample += sum);
+            rest[..later.len()].copy_from_slice(later);
         } else {
-            self.long.run(spectrum, &mut samples);
-            let (rise, fall) = samples.split_at_mut(BLOCK);
+            let mut cosines = [0.0; BLOCK];
+            self.long.cosines(spectrum, &mut cosines);
+            // Next to a short window, the block is silent first and then has a short fade.
+            let edge = |fade: &[f32]| {
+                let mut window = [1.0; BLOCK];
+                window[..FLAT].fill(0.0);
+                window[FLAT..FLAT + SHORT].copy_from_slice(fade);
+                window
+            };
             if sequence == Sequence::Stop {
-                rise[..FLAT].fill(0.0);
-                fade_in(&mut rise[FLAT..FLAT + SHORT], short_in);
+                add_rise(&mut samples, &cosines, &edge(short_in));
             } else {
-                fade_in(rise, long_in);
+                add_rise(&mut samples, &cosines, long_in);
             }
             if sequence == Sequence::Start {
-                fade_out(&mut fall[FLAT..FLAT + SHORT], short_out);
-                fall[FLAT + SHORT..].fill(0.0);
+                add_fall(&mut rest, &cosines, &edge(short_out));
             } else {
-                fade_out(fall, long_out);
+                add_fall(&mut rest, &cosines, long_out);
             }
-        }
-
-        let rest = samples.split_off(BLOCK);
-        for (sample, old) in samples.iter_mut().zip(&overlap.samples) {
-            *sample += old;
         }
         *overlap = Overlap { samples: rest, shape };
         samples
     }
 }
 
-fn fade_in(samples: &mut [f32], window: &[f32]) {
-    for (sample, factor) in samples.iter_mut().zip(window) {
-        *sample *= factor;
+// The cosine transform gives half of the samples. The others follow from its symmetries.
+
+/// Adds the first half of the samples of a window, which gets louder.
+fn add_rise(samples: &mut [f32], cosines: &[f32], window: &[f32]) {
+    let half = cosines.len() / 2;
+    let (low, high) = samples.split_at_mut(half);
+    let (low_window, high_window) = window.split_at(half);
+    for ((sample, value), factor) in low.iter_mut().zip(&cosines[half..]).zip(low_window) {
+        *sample += value * factor;
+    }
+    let values = cosines[half..].iter().rev();
+    for ((sample, value), factor) in high.iter_mut().zip(values).zip(high_window) {
+        *sample -= value * factor;
     }
 }
 
-fn fade_out(samples: &mut [f32], window: &[f32]) {
-    for (sample, factor) in samples.iter_mut().zip(window.iter().rev()) {
-        *sample *= factor;
+/// Adds the second half, which gets quieter.
+fn add_fall(samples: &mut [f32], cosines: &[f32], window: &[f32]) {
+    let half = cosines.len() / 2;
+    let (low, high) = samples.split_at_mut(half);
+    let (low_window, high_window) = window.split_at(half);
+    let values = cosines[..half].iter().rev();
+    for ((sample, value), factor) in low.iter_mut().zip(values).zip(high_window.iter().rev()) {
+        *sample -= value * factor;
+    }
+    for ((sample, value), factor) in
+        high.iter_mut().zip(&cosines[..half]).zip(low_window.iter().rev())
+    {
+        *sample -= value * factor;
     }
 }
 
@@ -155,13 +176,23 @@ fn bessel(x: f64) -> f64 {
     sum
 }
 
-/// The inverse modified cosine transform, from `size` values to twice as many samples.
-pub(crate) struct Transform {
-    size: usize,
-    /// Factors around the Fourier transform. They also hold the scale.
-    twist: Vec<Complex>,
-    /// The roots of unity for the Fourier transform.
-    roots: Vec<Complex>,
+/// Complex numbers, with the real and imaginary parts apart so that several are calculated at once.
+#[derive(Clone, Copy)]
+pub(crate) struct Values<const COUNT: usize> {
+    pub re: [f32; COUNT],
+    pub im: [f32; COUNT],
+}
+
+impl<const COUNT: usize> Values<COUNT> {
+    pub const ZERO: Self = Values { re: [0.0; COUNT], im: [0.0; COUNT] };
+
+    pub fn get(&self, i: usize) -> Complex {
+        Complex { re: self.re[i], im: self.im[i] }
+    }
+
+    pub fn set(&mut self, i: usize, value: Complex) {
+        (self.re[i], self.im[i]) = (value.re, value.im);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -174,89 +205,200 @@ impl Complex {
     pub fn from_angle(angle: f64, scale: f64) -> Self {
         Complex { re: (angle.cos() * scale) as f32, im: (angle.sin() * scale) as f32 }
     }
+}
 
-    pub fn times(self, other: Self) -> Self {
-        Complex {
+/// Four numbers that are calculated at once.
+#[derive(Clone, Copy)]
+struct Four([f32; 4]);
+
+impl Four {
+    #[inline(always)]
+    fn load(list: &[f32], position: usize) -> Self {
+        let list = &list[position..position + 4];
+        Four([list[0], list[1], list[2], list[3]])
+    }
+
+    #[inline(always)]
+    fn store(self, list: &mut [f32], position: usize) {
+        list[position..position + 4].copy_from_slice(&self.0);
+    }
+}
+
+macro_rules! operator {
+    ($trait:ident, $name:ident, $sign:tt) => {
+        impl std::ops::$trait for Four {
+            type Output = Four;
+
+            #[inline(always)]
+            fn $name(self, other: Four) -> Four {
+                let (a, b) = (self.0, other.0);
+                Four([a[0] $sign b[0], a[1] $sign b[1], a[2] $sign b[2], a[3] $sign b[3]])
+            }
+        }
+    };
+}
+operator!(Add, add, +);
+operator!(Sub, sub, -);
+operator!(Mul, mul, *);
+
+/// Four complex numbers.
+#[derive(Clone, Copy)]
+struct Points {
+    re: Four,
+    im: Four,
+}
+
+impl Points {
+    /// Four times the same number.
+    fn all(value: Complex) -> Self {
+        Points { re: Four([value.re; 4]), im: Four([value.im; 4]) }
+    }
+
+    fn from_fn(value: impl Fn(usize) -> Complex) -> Self {
+        let values = [0, 1, 2, 3].map(value);
+        Points { re: Four(values.map(|value| value.re)), im: Four(values.map(|value| value.im)) }
+    }
+
+    #[inline(always)]
+    fn load<const COUNT: usize>(values: &Values<COUNT>, position: usize) -> Self {
+        Points { re: Four::load(&values.re, position), im: Four::load(&values.im, position) }
+    }
+
+    #[inline(always)]
+    fn store<const COUNT: usize>(self, values: &mut Values<COUNT>, position: usize) {
+        self.re.store(&mut values.re, position);
+        self.im.store(&mut values.im, position);
+    }
+
+    #[inline(always)]
+    fn plus(self, other: Self) -> Self {
+        Points { re: self.re + other.re, im: self.im + other.im }
+    }
+
+    #[inline(always)]
+    fn minus(self, other: Self) -> Self {
+        Points { re: self.re - other.re, im: self.im - other.im }
+    }
+
+    #[inline(always)]
+    fn times(self, other: Self) -> Self {
+        Points {
             re: self.re * other.re - self.im * other.im,
             im: self.re * other.im + self.im * other.re,
         }
     }
 }
 
-impl Transform {
-    pub fn new(size: usize) -> Self {
+/// A Fourier transform of four points, for four of them at once. The results are not turned yet.
+#[inline(always)]
+fn butterfly([a, b, c, d]: [Points; 4]) -> [Points; 4] {
+    let (sum, difference) = (a.plus(c), a.minus(c));
+    let (other_sum, other) = (b.plus(d), b.minus(d));
+    [
+        sum.plus(other_sum),
+        Points { re: difference.re + other.im, im: difference.im - other.re },
+        sum.minus(other_sum),
+        Points { re: difference.re - other.im, im: difference.im + other.re },
+    ]
+}
+
+/// Cosine transforms of type 4 with `SIZE` values. `HALF` is half of that.
+pub(crate) struct Transform<const SIZE: usize, const HALF: usize> {
+    /// Factors around the Fourier transform. They also hold the scale.
+    twist: Vec<Points>,
+    /// For the steps of the Fourier transform: roots of unity, with their squares and cubes.
+    roots: Vec<[Points; 3]>,
+}
+
+impl<const SIZE: usize, const HALF: usize> Transform<SIZE, HALF> {
+    pub fn new() -> Self {
         // The format wants a factor of 1 / size for the whole transform. It is applied twice.
-        let scale = (1.0 / size as f64).sqrt();
-        let angle = |i: usize| -PI * (8 * i + 1) as f64 / (8 * size) as f64;
-        let points = size / 2;
-        let root = |i: usize| -2.0 * PI * i as f64 / points as f64;
+        let scale = (1.0 / SIZE as f64).sqrt();
+        let twist =
+            |i: usize| Complex::from_angle(-PI * (8 * i + 1) as f64 / (8 * SIZE) as f64, scale);
+        let root = |i: usize| Complex::from_angle(-2.0 * PI * i as f64 / HALF as f64, 1.0);
         Transform {
-            size,
-            twist: (0..points).map(|i| Complex::from_angle(angle(i), scale)).collect(),
-            roots: (0..points / 2).map(|i| Complex::from_angle(root(i), 1.0)).collect(),
+            twist: (0..HALF / 4).map(|n| Points::from_fn(|i| twist(4 * n + i))).collect(),
+            roots: (0..HALF / 16)
+                .map(|n| [1, 2, 3].map(|power| Points::from_fn(|i| root(power * (4 * n + i)))))
+                .collect(),
         }
     }
 
-    fn run(&self, input: &[f32], output: &mut [f32]) {
-        let size = self.size;
-        let half = size / 2;
-        let cosines = self.cosines(input);
-        // The symmetries of the cosines give the other samples.
-        for i in 0..half {
-            output[i] = cosines[half + i];
-            output[size - 1 - i] = -cosines[half + i];
-            output[size + i] = -cosines[half - 1 - i];
-            output[2 * size - 1 - i] = -cosines[half - 1 - i];
-        }
-    }
-
-    /// A cosine transform of type 4, divided by its size.
-    pub fn cosines(&self, input: &[f32]) -> Vec<f32> {
-        let size = self.size;
+    /// A cosine transform, divided by its size.
+    pub fn cosines(&self, input: &[f32; SIZE], output: &mut [f32; SIZE]) {
         // It is made from a Fourier transform with half the size.
-        let mut points: Vec<Complex> = (0..size / 2)
-            .map(|i| Complex { re: input[2 * i], im: input[size - 1 - 2 * i] }.times(self.twist[i]))
-            .collect();
-        self.fourier(&mut points);
-        let mut cosines = vec![0.0; size];
-        for (i, (point, &twist)) in points.iter().zip(&self.twist).enumerate() {
-            let point = point.times(twist);
-            cosines[2 * i] = point.re;
-            cosines[size - 1 - 2 * i] = -point.im;
+        let (mut points, mut other) = (Values::<HALF>::ZERO, Values::<HALF>::ZERO);
+        for (n, &twist) in self.twist.iter().enumerate().take(HALF / 4) {
+            let (low, high) = (&input[8 * n..8 * n + 8], &input[SIZE - 8 - 8 * n..SIZE - 8 * n]);
+            let value = Points {
+                re: Four([low[0], low[2], low[4], low[6]]),
+                im: Four([high[7], high[5], high[3], high[1]]),
+            };
+            value.times(twist).store(&mut points, 4 * n);
         }
-        cosines
+        let points = self.fourier(&mut points, &mut other);
+        for (n, &twist) in self.twist.iter().enumerate().take(HALF / 4) {
+            let Points { re: Four(re), im: Four(im) } = Points::load(points, 4 * n).times(twist);
+            let low = &mut output[8 * n..8 * n + 8];
+            (low[0], low[2], low[4], low[6]) = (re[0], re[1], re[2], re[3]);
+            let high = &mut output[SIZE - 8 - 8 * n..SIZE - 8 * n];
+            (high[7], high[5], high[3], high[1]) = (-im[0], -im[1], -im[2], -im[3]);
+        }
     }
 
-    /// The same with sines.
-    pub fn sines(&self, input: &[f32]) -> Vec<f32> {
-        let reversed: Vec<f32> = input.iter().rev().copied().collect();
-        let mut sines = self.cosines(&reversed);
-        sines.iter_mut().skip(1).step_by(2).for_each(|value| *value = -*value);
-        sines
-    }
-
-    fn fourier(&self, points: &mut [Complex]) {
-        let count = points.len();
-        let shift = usize::BITS - count.trailing_zeros();
-        for i in 0..count {
-            let other = i.reverse_bits() >> shift;
-            if i < other {
-                points.swap(i, other);
+    /// Each step goes from one of the lists to the other, which puts the results in order. Gives
+    /// the list with the results.
+    fn fourier<'a>(
+        &self,
+        mut from: &'a mut Values<HALF>,
+        mut to: &'a mut Values<HALF>,
+    ) -> &'a Values<HALF> {
+        let quarter = HALF / 4;
+        for (n, roots) in self.roots.iter().enumerate().take(HALF / 16) {
+            let parts = [0, 1, 2, 3].map(|i| Points::load(from, i * quarter + 4 * n));
+            let [a, b, c, d] = butterfly(parts);
+            let parts = [a, b.times(roots[0]), c.times(roots[1]), d.times(roots[2])];
+            // The four results of each point go next to each other.
+            for i in 0..4 {
+                let re = Four(parts.map(|part| part.re.0[i]));
+                let im = Four(parts.map(|part| part.im.0[i]));
+                Points { re, im }.store(to, 16 * n + 4 * i);
             }
         }
-        let mut width = 1;
-        while width < count {
-            let step = count / (2 * width);
-            for group in points.chunks_exact_mut(2 * width) {
-                let (low, high) = group.split_at_mut(width);
-                for (i, (a, b)) in low.iter_mut().zip(high).enumerate() {
-                    let product = b.times(self.roots[i * step]);
-                    *b = Complex { re: a.re - product.re, im: a.im - product.im };
-                    *a = Complex { re: a.re + product.re, im: a.im + product.im };
+        std::mem::swap(&mut from, &mut to);
+
+        let (mut left, mut stride) = (quarter, 4);
+        while left >= 4 {
+            for n in 0..left / 4 {
+                let roots = self.roots[n * stride / 4]
+                    .map(|p| Points::all(Complex { re: p.re.0[0], im: p.im.0[0] }));
+                for i in (0..stride).step_by(4) {
+                    let parts =
+                        [0, 1, 2, 3].map(|j| Points::load(from, n * stride + j * quarter + i));
+                    let mut parts = butterfly(parts);
+                    if n > 0 {
+                        for (part, root) in parts[1..].iter_mut().zip(roots) {
+                            *part = part.times(root);
+                        }
+                    }
+                    for (j, part) in parts.into_iter().enumerate() {
+                        part.store(to, (4 * n + j) * stride + i);
+                    }
                 }
             }
-            width *= 2;
+            std::mem::swap(&mut from, &mut to);
+            (left, stride) = (left / 4, 4 * stride);
         }
+        if left == 2 {
+            for i in (0..HALF / 2).step_by(4) {
+                let (a, b) = (Points::load(from, i), Points::load(from, HALF / 2 + i));
+                a.plus(b).store(to, i);
+                a.minus(b).store(to, HALF / 2 + i);
+            }
+            std::mem::swap(&mut from, &mut to);
+        }
+        from
     }
 }
 
@@ -274,21 +416,40 @@ mod tests {
         (0..count).map(|_| next()).collect()
     }
 
+    fn check<const SIZE: usize, const HALF: usize>() {
+        let input = noise(SIZE);
+        let mut output = [0.0; SIZE];
+        Transform::<SIZE, HALF>::new().cosines(input[..].try_into().unwrap(), &mut output);
+        for (n, &value) in output.iter().enumerate() {
+            let phase = PI / SIZE as f64 * (n as f64 + 0.5);
+            let parts = input.iter().enumerate();
+            let sum: f64 =
+                parts.map(|(k, &x)| f64::from(x) * (phase * (k as f64 + 0.5)).cos()).sum();
+            assert!((sum / SIZE as f64 - f64::from(value)).abs() < 1e-6);
+        }
+    }
+
     #[test]
-    fn transform_follows_its_definition() {
-        for size in [SHORT, BLOCK] {
-            let input = noise(size);
-            let mut output = vec![0.0; 2 * size];
-            Transform::new(size).run(&input, &mut output);
-            for (n, &sample) in output.iter().enumerate().step_by(7) {
-                let phase = PI / size as f64 * (n as f64 + 0.5 + size as f64 / 2.0);
-                let sum: f64 = input
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &x)| f64::from(x) * (phase * (k as f64 + 0.5)).cos())
-                    .sum();
-                assert!((sum / size as f64 - f64::from(sample)).abs() < 1e-6);
-            }
+    fn transforms_follow_their_definition() {
+        check::<32, 16>();
+        check::<64, 32>();
+        check::<128, 64>();
+        check::<1024, 512>();
+    }
+
+    #[test]
+    fn windows_follow_their_definition() {
+        let spectrum: [f32; BLOCK] = noise(BLOCK).try_into().unwrap();
+        let mut overlap = Overlap::new();
+        let first = Filterbank::new().run(&spectrum, Sequence::Long, Shape::Sine, &mut overlap);
+        for (n, &sample) in first.iter().chain(&overlap.samples).enumerate().step_by(7) {
+            let time = n as f64 + 0.5;
+            let phase = PI / BLOCK as f64 * (time + BLOCK as f64 / 2.0);
+            let parts = spectrum.iter().enumerate();
+            let sum: f64 =
+                parts.map(|(k, &x)| f64::from(x) * (phase * (k as f64 + 0.5)).cos()).sum();
+            let window = (PI / (2 * BLOCK) as f64 * time).sin();
+            assert!((sum / BLOCK as f64 * window - f64::from(sample)).abs() < 1e-6);
         }
     }
 

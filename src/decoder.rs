@@ -9,10 +9,11 @@ use crate::coupling::{Coupling, Stage};
 use crate::error::{DecodeError, Result};
 use crate::filterbank::{Filterbank, Overlap, BLOCK};
 use crate::frame::Frame;
-use crate::highs::{sound::COLUMNS, Highs};
+use crate::highs::sound::{Space, COLUMNS};
+use crate::highs::Highs;
 use crate::parametric::Parametric;
 use crate::stereo::{add_noise, join, read_mask, Noise};
-use crate::subbands::{join_history, Subbands, BANDS, LOW_BANDS};
+use crate::subbands::{JoinHistory, Subbands, BANDS, LOW_BANDS};
 use crate::tables::bands::bands;
 use std::collections::BTreeMap;
 
@@ -262,16 +263,16 @@ impl Decoder {
             if let Some(extended) = &mut self.extended {
                 let side = place.map_or(0, |place| place.2);
                 let one = only_one && speaker == Speaker::FrontCenter;
-                let mut sides = extended.run(position, side, &samples, one);
-                samples = sides.remove(0);
-                if let Some(mut right) = sides.pop() {
-                    right.iter_mut().for_each(|sample| *sample /= 32768.0);
+                let (left, right) = extended.run(position, side, &samples, one);
+                if let Some(right) = right {
                     channels.push((Speaker::FrontRight, right));
                     speaker = Speaker::FrontLeft;
                 }
+                samples = left;
+            } else {
+                // The format has the loudest sample at 32768.
+                samples.iter_mut().for_each(|sample| *sample /= 32768.0);
             }
-            // The format has the loudest sample at 32768.
-            samples.iter_mut().for_each(|sample| *sample /= 32768.0);
             channels.push((speaker, samples));
         }
         channels.sort_by_key(|channel| channel.0);
@@ -287,9 +288,10 @@ struct Extended {
     /// How many subbands the output has.
     bands: usize,
     filters: Subbands,
+    space: Space,
     /// For each element, at the position of its first channel
     highs: BTreeMap<usize, Highs>,
-    stereo: Option<(Parametric, Vec<f32>)>,
+    stereo: Option<(Parametric, JoinHistory)>,
 }
 
 impl Extended {
@@ -298,8 +300,9 @@ impl Extended {
             core_rate,
             bands,
             filters: Subbands::new(),
+            space: Space::new(),
             highs: BTreeMap::new(),
-            stereo: stereo.then(|| (Parametric::new(), join_history(bands))),
+            stereo: stereo.then(|| (Parametric::new(), JoinHistory::new(bands))),
         }
     }
 
@@ -324,34 +327,44 @@ impl Extended {
         if let Ok(Some(mut bits)) = highs.read(bits, channels, checksum) {
             let bands = self.bands;
             let (stereo, _) =
-                self.stereo.get_or_insert_with(|| (Parametric::new(), join_history(bands)));
+                self.stereo.get_or_insert_with(|| (Parametric::new(), JoinHistory::new(bands)));
             // Without good data the stereo image stays as it is.
             let _ = stereo.read(&mut bits);
         }
     }
 
     /// Adds the high frequencies to the samples of a channel. If it is the only one, it can give
-    /// a second channel.
+    /// a second channel. The result is from -1 to 1.
     fn run(
         &mut self,
         position: usize,
         side: usize,
         samples: &[f32],
         only_one: bool,
-    ) -> Vec<Vec<f32>> {
+    ) -> (Vec<f32>, Option<Vec<f32>>) {
+        let bands = self.bands;
         self.element(position - side, side + 1);
-        let Some(highs) = self.highs.get_mut(&(position - side)) else { return Vec::new() };
-        let columns = highs.subbands(side, &self.filters, samples);
+        let highs = self.highs.get_mut(&(position - side)).expect("the element was just made");
+        highs.split(side, &self.filters, samples, &mut self.space);
+        let mut left = vec![0.0; COLUMNS * bands];
+        let columns = &self.space.columns;
         match &mut self.stereo {
             Some((stereo, history)) if only_one => {
-                let [left, right] = stereo.split(&columns);
-                let mut second = vec![0.0; right.len() * self.bands];
-                for (column, samples) in right.iter().zip(second.chunks_exact_mut(self.bands)) {
-                    self.filters.join(history, column, samples);
-                }
-                vec![highs.join(side, &self.filters, &left), second]
+                let mut right = vec![0.0; COLUMNS * bands];
+                let mut parts = left.chunks_exact_mut(bands).zip(right.chunks_exact_mut(bands));
+                stereo.split(columns, |a, b| {
+                    let (left, right) = parts.next().expect("there is space for all columns");
+                    highs.join(side, &self.filters, a, left);
+                    self.filters.join(history, b, right);
+                });
+                (left, Some(right))
             }
-            _ => vec![highs.join(side, &self.filters, &columns[..COLUMNS])],
+            _ => {
+                for (column, samples) in columns.iter().zip(left.chunks_exact_mut(bands)) {
+                    highs.join(side, &self.filters, column, samples);
+                }
+                (left, None)
+            }
         }
     }
 }
