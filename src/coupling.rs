@@ -1,12 +1,11 @@
 //! Coupling channels: sound that is stored once, and added to several other channels.
 
 use crate::bits::BitReader;
-use crate::channel::{Channel, Content};
+use crate::channel::{read_change, Channel, Content};
 use crate::channels::ElementKind;
 use crate::error::Result;
 use crate::filterbank::BLOCK;
 use crate::tables::bands::Bands;
-use crate::tables::huffman;
 
 /// When the sound is added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +76,7 @@ impl Coupling {
         let mut gains = vec![vec![1.0; count]];
         for _ in 1..lists {
             if independent || bits.flag()? {
-                let value = bits.symbol(&huffman::SCALE_FACTORS)? as i32 - 60;
+                let value = read_change(bits)?;
                 gains.push(vec![gain(value); count]);
                 continue;
             }
@@ -85,7 +84,7 @@ impl Coupling {
             let mut list = vec![0.0; count];
             for (factor, content) in list.iter_mut().zip(&channel.contents) {
                 if *content != Content::Zero {
-                    value += bits.symbol(&huffman::SCALE_FACTORS)? as i32 - 60;
+                    value += read_change(bits)?;
                     *factor = match signed {
                         // The lowest bit is the sign.
                         true if value & 1 == 1 => -gain(value >> 1),

@@ -17,15 +17,20 @@ struct Filter {
     /// Whether it runs from high to low frequencies.
     downward: bool,
     /// The weights of the results before, starting with the closest.
-    weights: Vec<f32>,
+    weights: [f32; LONGEST],
+    /// How many weights there are.
+    order: usize,
 }
+
+/// The most weights of a filter.
+const LONGEST: usize = 20;
 
 impl Shaping {
     /// Reads the filters. They do not reach above the band `limit`.
     pub fn read(bits: &mut BitReader, arrangement: &Arrangement, limit: usize) -> Result<Self> {
         let short = arrangement.sequence == Sequence::Short;
         let (windows, count_bits, length_bits, order_bits, highest_order) =
-            if short { (8, 1, 4, 3, 7) } else { (1, 2, 6, 5, 20) };
+            if short { (8, 1, 4, 3, 7) } else { (1, 2, 6, 5, LONGEST) };
         let limit = limit.min(arrangement.bands);
         let mut filters = Vec::new();
         for window in 0..windows {
@@ -43,7 +48,7 @@ impl Shaping {
                     let weights = read_weights(bits, order, fine)?;
                     let start = window * SHORT + arrangement.start(bottom.min(limit));
                     let end = window * SHORT + arrangement.start(top.min(limit));
-                    filters.push(Filter { range: start..end, downward, weights });
+                    filters.push(Filter { range: start..end, downward, weights, order });
                 }
                 top = bottom;
             }
@@ -55,45 +60,60 @@ impl Shaping {
         for filter in &self.filters {
             let part = &mut spectrum[filter.range.clone()];
             if filter.downward {
-                run(part.iter_mut().rev(), &filter.weights);
+                run(part.iter_mut().rev(), filter);
             } else {
-                run(part.iter_mut(), &filter.weights);
+                run(part.iter_mut(), filter);
             }
         }
     }
 }
 
-fn run<'a>(values: impl Iterator<Item = &'a mut f32>, weights: &[f32]) {
-    // The latest result is at `newest`, and the one before is after it.
-    let mut results = [0.0; 32];
-    let mut newest = 0;
-    for value in values {
-        for (i, weight) in weights.iter().enumerate() {
-            *value -= weight * results[(newest + i) % 32];
-        }
-        newest = (newest + 31) % 32;
-        results[newest] = *value;
+fn run<'a>(values: impl Iterator<Item = &'a mut f32>, filter: &Filter) {
+    match filter.order {
+        0..=8 => run_with::<8>(values, &filter.weights),
+        9..=12 => run_with::<12>(values, &filter.weights),
+        _ => run_with::<LONGEST>(values, &filter.weights),
     }
 }
 
-fn read_weights(bits: &mut BitReader, order: usize, fine: bool) -> Result<Vec<f32>> {
+/// Runs a filter with at most `COUNT` weights.
+fn run_with<'a, const COUNT: usize>(
+    values: impl Iterator<Item = &'a mut f32>,
+    weights: &[f32; LONGEST],
+) {
+    // What the results so far add to the next values
+    let mut sums = [0.0; COUNT];
+    for value in values {
+        *value -= sums[0];
+        let mut next = [0.0; COUNT];
+        next[..COUNT - 1].copy_from_slice(&sums[1..]);
+        for (sum, weight) in next.iter_mut().zip(weights) {
+            *sum += weight * *value;
+        }
+        sums = next;
+    }
+}
+
+fn read_weights(bits: &mut BitReader, order: usize, fine: bool) -> Result<[f32; LONGEST]> {
     let resolution = if fine { 4 } else { 3 };
     // The highest bit can be left out when it is the same as the sign.
     let width = resolution - u32::from(bits.flag()?);
     let half = f64::from(1 << (resolution - 1));
-    let mut weights: Vec<f64> = Vec::with_capacity(order);
-    for _ in 0..order {
+    let mut weights = [0.0f64; LONGEST];
+    for last in 0..order {
         let mut number = bits.bits(width)? as i32;
         if number >> (width - 1) != 0 {
             number -= 1 << width;
         }
         let steps = if number < 0 { half + 0.5 } else { half - 0.5 };
         let reflection = (f64::from(number) * PI / 2.0 / steps).sin();
-        let last = weights.len();
-        let longer = (0..last).map(|i| weights[i] + reflection * weights[last - 1 - i]);
-        weights = longer.chain([reflection]).collect();
+        let shorter = weights;
+        for i in 0..last {
+            weights[i] = shorter[i] + reflection * shorter[last - 1 - i];
+        }
+        weights[last] = reflection;
     }
-    Ok(weights.into_iter().map(|weight| weight as f32).collect())
+    Ok(weights.map(|weight| weight as f32))
 }
 
 #[cfg(test)]
@@ -103,7 +123,9 @@ mod tests {
     #[test]
     fn filter_uses_earlier_results() {
         let mut values = [1.0, 0.0, 0.0, 1.0];
-        run(values.iter_mut(), &[0.5, 0.25]);
+        let mut weights = [0.0; LONGEST];
+        weights[..2].copy_from_slice(&[0.5, 0.25]);
+        run_with::<8>(values.iter_mut(), &weights);
         assert_eq!(values, [1.0, -0.5, 0.0, 1.125]);
     }
 

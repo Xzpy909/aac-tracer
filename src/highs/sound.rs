@@ -4,7 +4,7 @@ use super::bands::{Bands, Header, NOISE_BANDS};
 use super::data::Side;
 use super::grid::STEPS;
 use crate::filterbank::Complex;
-use crate::subbands::{join_history, split_history, Column, Subbands, BANDS, LOW_BANDS};
+use crate::subbands::{Column, JoinHistory, LowColumn, Subbands, BANDS, BEFORE, LOW_BANDS};
 use crate::tables::subbands::NOISE;
 
 /// Samples of each subband in a block.
@@ -13,17 +13,36 @@ pub(crate) const COLUMNS: usize = 2 * STEPS;
 pub(crate) const EXTRA: usize = 6;
 /// The filter that removes tones looks this far back.
 const BACK: usize = 2;
+/// Samples of the core in a block.
+const BLOCK: usize = COLUMNS * LOW_BANDS;
 
-const EMPTY: Column = [Complex { re: 0.0, im: 0.0 }; BANDS];
+/// Space to work in, for all channels.
+pub(crate) struct Space {
+    /// The low subbands of the block. They start `BACK` and `EXTRA` samples early.
+    low: Vec<LowColumn>,
+    /// The high subbands of the block and of the `EXTRA` samples after it. In the end, the low ones
+    /// are there too. After the block, those are the only ones.
+    pub columns: Vec<Column>,
+}
+
+impl Space {
+    pub fn new() -> Self {
+        Space {
+            low: vec![LowColumn::ZERO; BACK + EXTRA + COLUMNS],
+            columns: vec![Column::ZERO; COLUMNS + EXTRA],
+        }
+    }
+}
 
 /// What a channel keeps from one block to the next.
 pub(crate) struct Channel {
-    split_history: Vec<f32>,
-    join_history: Vec<f32>,
-    /// The low subbands. They come early by `EXTRA` samples.
-    low: Vec<Column>,
-    /// The high subbands. The last ones are for the next block.
-    high: Vec<Column>,
+    /// The last samples of the core.
+    samples: [f32; BEFORE],
+    join_history: JoinHistory,
+    /// The last low subbands. They come early by `EXTRA` samples.
+    low: [LowColumn; BACK + EXTRA],
+    /// The high subbands that already belong to the next block.
+    high: [Column; EXTRA],
     /// Where the low frequencies ended in the last block.
     low_end: usize,
     whitening: [u8; NOISE_BANDS],
@@ -55,10 +74,10 @@ const WEIGHTS: [f32; SMOOTH + 1] = [0.0318305, 0.1151638, 0.2181695, 0.3015028, 
 impl Channel {
     pub fn new(output_bands: usize) -> Self {
         Channel {
-            split_history: split_history(),
-            join_history: join_history(output_bands),
-            low: vec![EMPTY; BACK + EXTRA],
-            high: vec![EMPTY; EXTRA],
+            samples: [0.0; BEFORE],
+            join_history: JoinHistory::new(output_bands),
+            low: [LowColumn::ZERO; BACK + EXTRA],
+            high: [Column::ZERO; EXTRA],
             low_end: LOW_BANDS,
             whitening: [0; NOISE_BANDS],
             filter: [0.0; NOISE_BANDS],
@@ -77,52 +96,56 @@ impl Channel {
         self.noise_position = 0;
     }
 
-    /// Splits the samples of a block, and adds the high frequencies. Without a `side` there are
-    /// none. After the subbands of the block there are the lowest ones of the next `EXTRA` samples.
-    pub fn subbands(
+    /// Splits the samples of a block into the columns of `space`, and adds the high frequencies.
+    /// Without a `side` there are none.
+    pub fn split(
         &mut self,
         filters: &Subbands,
         samples: &[f32],
         side: Option<(&Side, &Header, &Bands)>,
-    ) -> Vec<Column> {
-        for samples in samples.chunks_exact(LOW_BANDS) {
-            self.low.push(filters.split(&mut self.split_history, samples));
+        space: &mut Space,
+    ) {
+        let mut all = [0.0; BEFORE + BLOCK];
+        all[..BEFORE].copy_from_slice(&self.samples);
+        all[BEFORE..].copy_from_slice(samples);
+        self.samples.copy_from_slice(&all[BLOCK..]);
+        space.low[..BACK + EXTRA].copy_from_slice(&self.low);
+        let parts = all.windows(BEFORE + LOW_BANDS).step_by(LOW_BANDS);
+        for (samples, column) in parts.zip(&mut space.low[BACK + EXTRA..]) {
+            filters.split(samples.try_into().unwrap(), column);
         }
-        self.high.resize(COLUMNS + EXTRA, EMPTY);
+        self.low.copy_from_slice(&space.low[COLUMNS..]);
+
+        space.columns[..EXTRA].copy_from_slice(&self.high);
+        space.columns[EXTRA..].fill(Column::ZERO);
         let (mut start, mut low_end) = (0, LOW_BANDS);
         if let Some((side, header, bands)) = side {
-            self.copy(side, bands);
-            self.adjust(side, header, bands);
+            self.copy(side, bands, space);
+            self.adjust(side, header, bands, &mut space.columns);
             start = 2 * side.grid.borders[0];
             low_end = bands.low_end;
         } else {
             self.tones = [false; BANDS];
             self.attack = false;
         }
+        self.high.copy_from_slice(&space.columns[COLUMNS..]);
 
-        let mut columns = self.low[BACK..].to_vec();
-        for (i, (column, high)) in columns.iter_mut().zip(&self.high).take(COLUMNS).enumerate() {
+        for (i, (column, low)) in space.columns.iter_mut().zip(&space.low[BACK..]).enumerate() {
             let end = if i < start { self.low_end } else { low_end };
-            column[end..].copy_from_slice(&high[end..]);
+            column.re[..end].copy_from_slice(&low.re[..end]);
+            column.im[..end].copy_from_slice(&low.im[..end]);
         }
         self.low_end = low_end;
-        self.low.drain(..COLUMNS);
-        self.high.drain(..COLUMNS);
-        columns
     }
 
-    /// Makes sound from subbands.
-    pub fn join(&mut self, filters: &Subbands, columns: &[Column], bands: usize) -> Vec<f32> {
-        let mut samples = vec![0.0; columns.len() * bands];
-        for (column, samples) in columns.iter().zip(samples.chunks_exact_mut(bands)) {
-            filters.join(&mut self.join_history, column, samples);
-        }
-        samples
+    /// Makes sound from a column.
+    pub fn join(&mut self, filters: &Subbands, column: &Column, samples: &mut [f32]) {
+        filters.join(&mut self.join_history, column, samples);
     }
 
     /// Copies low subbands to higher ones. A filter makes them less like tones where the stream
     /// asks for it.
-    fn copy(&mut self, side: &Side, bands: &Bands) {
+    fn copy(&mut self, side: &Side, bands: &Bands, space: &mut Space) {
         for (i, &mode) in side.whitening.iter().enumerate() {
             let goal = match (mode, self.whitening[i]) {
                 (0, 1) | (1, 0) => 0.6,
@@ -140,33 +163,62 @@ impl Channel {
 
         let borders = &side.grid.borders;
         let range = 2 * borders[0]..2 * borders[borders.len() - 1];
-        self.high[range.clone()].fill(EMPTY);
+        space.columns[range.clone()].fill(Column::ZERO);
+        let filtered = self.filter.iter().any(|&strength| strength > 0.0);
+        let predictions = filtered.then(|| predictions(&space.low, bands.low_end));
         for patch in &bands.patches {
+            let (from, to) =
+                (patch.from..patch.from + patch.count, patch.to..patch.to + patch.count);
+            // For each subband: how much the last sample and the one before count
+            let (mut first, mut second) = (LowColumn::ZERO, LowColumn::ZERO);
             for i in 0..patch.count {
-                let (from, to) = (patch.from + i, patch.to + i);
-                let band = bands.noise.partition_point(|&border| border <= to) - 1;
-                let strength = self.filter[band];
-                let (mut first, mut second) = Default::default();
-                if strength > 0.0 {
-                    (first, second) = prediction(&self.low, from);
-                    first = scaled(first, strength);
-                    second = scaled(second, strength * strength);
+                let part = bands.noise.partition_point(|&border| border <= patch.to + i) - 1;
+                let strength = self.filter[part];
+                if let Some((last, before)) = &predictions {
+                    first.set(i, scaled(last.get(patch.from + i), strength));
+                    second.set(i, scaled(before.get(patch.from + i), strength * strength));
                 }
-                for column in range.clone() {
-                    let [before, last, now] =
-                        [column, column + 1, column + 2].map(|column| self.low[column][from]);
-                    let (last, before) = (last.times(first), before.times(second));
-                    self.high[column][to] = Complex {
-                        re: now.re + last.re + before.re,
-                        im: now.im + last.im + before.im,
-                    };
+            }
+            for column in range.clone() {
+                let [before, last, now] = [column, column + 1, column + 2].map(|column| {
+                    let low = &space.low[column];
+                    (&low.re[from.clone()], &low.im[from.clone()])
+                });
+                let target = &mut space.columns[column];
+                let re = &mut target.re[to.clone()];
+                let im = &mut target.im[to.clone()];
+                if !filtered {
+                    re.copy_from_slice(now.0);
+                    im.copy_from_slice(now.1);
+                    continue;
+                }
+                let count = re.len();
+                let (im, now, last, before) = (
+                    &mut im[..count],
+                    (&now.0[..count], &now.1[..count]),
+                    (&last.0[..count], &last.1[..count]),
+                    (&before.0[..count], &before.1[..count]),
+                );
+                let (first, second) = (
+                    (&first.re[..count], &first.im[..count]),
+                    (&second.re[..count], &second.im[..count]),
+                );
+                for i in 0..count {
+                    re[i] = now.0[i] + last.0[i] * first.0[i] - last.1[i] * first.1[i]
+                        + before.0[i] * second.0[i]
+                        - before.1[i] * second.1[i];
+                    im[i] = now.1[i]
+                        + last.0[i] * first.1[i]
+                        + last.1[i] * first.0[i]
+                        + before.0[i] * second.1[i]
+                        + before.1[i] * second.0[i];
                 }
             }
         }
     }
 
     /// Gives the high subbands the levels in the stream, and adds noise and tones.
-    fn adjust(&mut self, side: &Side, header: &Header, bands: &Bands) {
+    fn adjust(&mut self, side: &Side, header: &Header, bands: &Bands, columns: &mut [Column]) {
         let (start, end) = (bands.low_end, bands.end());
         let mut tones = [false; BANDS];
         for (band, &tone) in bands.fine.windows(2).zip(&side.tones) {
@@ -187,13 +239,14 @@ impl Channel {
             let (mut wanted, mut present) = ([0.0f32; BANDS], [0.0f32; BANDS]);
             let (mut gain, mut noise_level) = ([0.0f32; BANDS], [0.0f32; BANDS]);
             let mut tone_level = [0.0f32; BANDS];
+            for column in &columns[range.clone()] {
+                for ((sum, re), im) in present.iter_mut().zip(&column.re).zip(&column.im) {
+                    *sum += re * re + im * im;
+                }
+            }
+            present.iter_mut().for_each(|sum| *sum /= range.len() as f32);
             for (band, &energy) in levels.windows(2).zip(&side.energies[envelope]) {
                 let band = band[0]..band[1];
-                for k in band.clone() {
-                    let power = |column: &Column| column[k].re.powi(2) + column[k].im.powi(2);
-                    let sum: f32 = self.high[range.clone()].iter().map(power).sum();
-                    present[k] = sum / range.len() as f32;
-                }
                 if !header.separate {
                     let mean = present[band.clone()].iter().sum::<f32>() / band.len() as f32;
                     present[band.clone()].fill(mean);
@@ -253,37 +306,52 @@ impl Channel {
                 self.gains = [current; SMOOTH];
                 self.gains_known = true;
             }
-            for column in &mut self.high[range] {
+            // The tones turn by a quarter with every sample, in the other direction for odd subbands.
+            let mut turned = tone_level;
+            turned.iter_mut().skip(1).step_by(2).for_each(|level| *level = -*level);
+            // Subbands with a tone have no noise.
+            let quiet = tone_level.map(|level| if level != 0.0 || attack { 0.0 } else { 1.0 });
+            for column in &mut columns[range] {
                 let mut now = current;
                 if header.smooth && !attack {
-                    for k in start..end {
-                        now.gain[k] *= WEIGHTS[SMOOTH];
-                        now.noise[k] *= WEIGHTS[SMOOTH];
-                        for (old, weight) in self.gains.iter().zip(WEIGHTS) {
-                            now.gain[k] += weight * old.gain[k];
-                            now.noise[k] += weight * old.noise[k];
+                    let [a, b, c, d] = &self.gains;
+                    let smooth = |now: &mut [f32; BANDS], old: [&[f32; BANDS]; 4]| {
+                        for k in 0..BANDS {
+                            now[k] = now[k] * WEIGHTS[4]
+                                + old[0][k] * WEIGHTS[0]
+                                + old[1][k] * WEIGHTS[1]
+                                + old[2][k] * WEIGHTS[2]
+                                + old[3][k] * WEIGHTS[3];
                         }
-                    }
+                    };
+                    smooth(&mut now.gain, [&a.gain, &b.gain, &c.gain, &d.gain]);
+                    smooth(&mut now.noise, [&a.noise, &b.noise, &c.noise, &d.noise]);
                 }
                 self.gains.rotate_left(1);
                 self.gains[SMOOTH - 1] = current;
 
-                // The tones turn by a quarter with every sample, in the other direction for odd
-                // subbands.
-                let (re, im) = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][self.tone_phase];
+                let count = end - start;
+                let (re, im) = (&mut column.re[start..end], &mut column.im[start..end]);
+                let (gain, level) = (&now.gain[start..end], &now.noise[start..end]);
+                let quiet = &quiet[start..end];
+                let position = self.noise_position + 1;
+                self.noise_position = (self.noise_position + count) % NOISE.len();
+                let noise_re = &NOISE_RE[position..position + count];
+                let noise_im = &NOISE_IM[position..position + count];
+                for k in 0..count {
+                    let level = level[k] * quiet[k];
+                    re[k] = re[k] * gain[k] + level * noise_re[k];
+                    im[k] = im[k] * gain[k] + level * noise_im[k];
+                }
+                let (part, tones, sign) = match self.tone_phase {
+                    0 => (re, &tone_level, 1.0),
+                    1 => (im, &turned, 1.0),
+                    2 => (re, &tone_level, -1.0),
+                    _ => (im, &turned, -1.0),
+                };
                 self.tone_phase = (self.tone_phase + 1) % 4;
-                for k in start..end {
-                    self.noise_position = (self.noise_position + 1) % NOISE.len();
-                    let value = &mut column[k];
-                    *value = scaled(*value, now.gain[k]);
-                    if tone_level[k] != 0.0 {
-                        value.re += tone_level[k] * re;
-                        value.im += tone_level[k] * if k % 2 == 0 { im } else { -im };
-                    } else if !attack {
-                        let noise = NOISE[self.noise_position];
-                        value.re += now.noise[k] * noise.0;
-                        value.im += now.noise[k] * noise.1;
-                    }
+                for (value, tone) in part.iter_mut().zip(&tones[start..end]) {
+                    *value += sign * tone;
                 }
             }
         }
@@ -300,21 +368,51 @@ fn scaled(value: Complex, factor: f32) -> Complex {
     Complex { re: value.re * factor, im: value.im * factor }
 }
 
-/// The two factors that predict a sample of a subband best from the last one and the one before,
-/// with the other sign.
-fn prediction(columns: &[Column], band: usize) -> (Complex, Complex) {
-    // The sum of the products of each sample `a` steps back and the one `b` steps back
-    let correlation = |a: usize, b: usize| {
-        let (mut re, mut im) = (0.0, 0.0);
-        for i in BACK..columns.len() {
-            let (x, y) = (columns[i - a][band], columns[i - b][band]);
-            re += f64::from(x.re * y.re + x.im * y.im);
-            im += f64::from(x.im * y.re - x.re * y.im);
+/// For the lowest subbands: the two factors that predict a sample best from the last one and the one
+/// before, with the other sign.
+fn predictions(columns: &[LowColumn], bands: usize) -> (LowColumn, LowColumn) {
+    /// Adds the product of `x` and the conjugate of `y`, times `sign`.
+    fn add(sum: &mut [[f64; LOW_BANDS]; 2], x: &LowColumn, y: &LowColumn, sign: f64) {
+        let [re, im] = sum;
+        for k in 0..LOW_BANDS {
+            re[k] += sign * f64::from(x.re[k] * y.re[k] + x.im[k] * y.im[k]);
+            im[k] += sign * f64::from(x.im[k] * y.re[k] - x.re[k] * y.im[k]);
         }
-        (re, im)
-    };
-    let (one, two, between) = (correlation(0, 1), correlation(0, 2), correlation(1, 2));
-    let (last, before) = (correlation(1, 1).0, correlation(2, 2).0);
+    }
+    // The sums of the products of each sample with the last one, and with the one before
+    let (mut one, mut two) = ([[0.0; LOW_BANDS]; 2], [[0.0; LOW_BANDS]; 2]);
+    // The sums of the squares of the last samples
+    let mut last = [[0.0; LOW_BANDS]; 2];
+    for part in columns.windows(BACK + 1) {
+        add(&mut one, &part[2], &part[1], 1.0);
+        add(&mut two, &part[2], &part[0], 1.0);
+        add(&mut last, &part[1], &part[1], 1.0);
+    }
+    // The same one sample earlier only differs at both ends.
+    let end = columns.len() - 1;
+    let (mut between, mut before) = (one, last);
+    add(&mut between, &columns[end], &columns[end - 1], -1.0);
+    add(&mut between, &columns[1], &columns[0], 1.0);
+    add(&mut before, &columns[end - 1], &columns[end - 1], -1.0);
+    add(&mut before, &columns[0], &columns[0], 1.0);
+
+    let (mut first, mut second) = (LowColumn::ZERO, LowColumn::ZERO);
+    for k in 0..bands {
+        let pair = |sums: &[[f64; LOW_BANDS]; 2]| (sums[0][k], sums[1][k]);
+        let (a, b) = prediction(pair(&one), pair(&two), pair(&between), last[0][k], before[0][k]);
+        first.set(k, a);
+        second.set(k, b);
+    }
+    (first, second)
+}
+
+fn prediction(
+    one: (f64, f64),
+    two: (f64, f64),
+    between: (f64, f64),
+    last: f64,
+    before: f64,
+) -> (Complex, Complex) {
     let determinant =
         last * before - (between.0 * between.0 + between.1 * between.1) / (1.0 + 1e-6);
     let mut second = (0.0, 0.0);
@@ -340,3 +438,23 @@ fn prediction(columns: &[Column], band: usize) -> (Complex, Complex) {
         Default::default()
     }
 }
+
+/// The noise, with the start again after the end.
+static NOISE_RE: [f32; NOISE.len() + BANDS] = {
+    let mut list = [0.0; NOISE.len() + BANDS];
+    let mut i = 0;
+    while i < list.len() {
+        list[i] = NOISE[i % NOISE.len()].0;
+        i += 1;
+    }
+    list
+};
+static NOISE_IM: [f32; NOISE.len() + BANDS] = {
+    let mut list = [0.0; NOISE.len() + BANDS];
+    let mut i = 0;
+    while i < list.len() {
+        list[i] = NOISE[i % NOISE.len()].1;
+        i += 1;
+    }
+    list
+};

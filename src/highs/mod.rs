@@ -13,14 +13,12 @@ use crate::error::Result;
 use crate::subbands::{Column, Subbands};
 use bands::{Bands, Header};
 use data::{read_sides, Previous, Side};
-use sound::Channel;
+use sound::{Channel, Space};
 
 /// The high frequencies of a single channel or a pair.
 pub(crate) struct Highs {
     /// The rate that the bands are for.
     rate: u32,
-    /// How many subbands the output has: 64, or 32 if it has the same rate as the core.
-    output_bands: usize,
     header: Option<(Header, Bands)>,
     previous: Vec<Previous>,
     channels: Vec<Channel>,
@@ -29,10 +27,10 @@ pub(crate) struct Highs {
 }
 
 impl Highs {
+    /// The output has 64 subbands, or 32 if it has the same rate as the core.
     pub fn new(channels: usize, core_rate: u32, output_bands: usize) -> Self {
         Highs {
             rate: 2 * core_rate,
-            output_bands,
             header: None,
             previous: vec![Previous::new(); channels],
             channels: (0..channels).map(|_| Channel::new(output_bands)).collect(),
@@ -85,17 +83,31 @@ impl Highs {
         Ok(None)
     }
 
-    /// The subbands of a channel for the samples of its core.
-    pub fn subbands(&mut self, channel: usize, filters: &Subbands, samples: &[f32]) -> Vec<Column> {
+    /// Splits the samples of the core of a channel into the columns of `space`, and adds the high
+    /// frequencies.
+    pub fn split(
+        &mut self,
+        channel: usize,
+        filters: &Subbands,
+        samples: &[f32],
+        space: &mut Space,
+    ) {
         let side = match (&self.header, self.sides.get(channel)) {
             (Some((header, bands)), Some(side)) => Some((side, header, bands)),
             _ => None,
         };
-        self.channels[channel].subbands(filters, samples, side)
+        self.channels[channel].split(filters, samples, side, space);
     }
 
-    pub fn join(&mut self, channel: usize, filters: &Subbands, columns: &[Column]) -> Vec<f32> {
-        self.channels[channel].join(filters, columns, self.output_bands)
+    /// Makes sound from a column.
+    pub fn join(
+        &mut self,
+        channel: usize,
+        filters: &Subbands,
+        column: &Column,
+        samples: &mut [f32],
+    ) {
+        self.channels[channel].join(filters, column, samples);
     }
 
     pub fn channels(&self) -> usize {

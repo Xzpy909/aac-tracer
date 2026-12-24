@@ -3,7 +3,7 @@
 //! The bands have complex samples. There is one for every 32 samples of the input, or for every 64
 //! samples when the output has twice the rate.
 
-use crate::filterbank::{Complex, Transform};
+use crate::filterbank::{Complex, Transform, Values};
 use crate::tables::subbands::WINDOW;
 use std::f64::consts::PI;
 
@@ -13,111 +13,155 @@ pub(crate) const LOW_BANDS: usize = 32;
 pub(crate) const BANDS: usize = 64;
 
 /// One sample of each band.
-pub(crate) type Column = [Complex; BANDS];
+pub(crate) type Column = Values<BANDS>;
+/// One sample of each band of the input.
+pub(crate) type LowColumn = Values<LOW_BANDS>;
+
+/// How many samples before the current ones [`Subbands::split`] needs.
+pub(crate) const BEFORE: usize = 288;
 
 /// The window with its signs. They alternate, because that folds it to the size of the transform.
-fn window() -> Vec<f32> {
-    let value = |i: usize| WINDOW[i.min(640 - i)] * if i / 128 % 2 == 0 { 1.0 } else { -1.0 };
-    (0..640).map(value).collect()
+fn window(i: usize) -> f32 {
+    WINDOW[i.min(640 - i)] * if i / 128 % 2 == 0 { 1.0 } else { -1.0 }
 }
 
 /// What the filters of all channels have in common.
 pub(crate) struct Subbands {
-    window: Vec<f32>,
-    small: Transform,
-    large: Transform,
-    /// Moves the phase of each band of the input.
-    twist: [Complex; LOW_BANDS],
+    /// The window for the input, in the order of the samples.
+    split_window: [[f32; 64]; 5],
+    /// The windows for outputs with 32 and 64 bands.
+    join_windows: [Vec<f32>; 2],
+    small: Transform<LOW_BANDS, { LOW_BANDS / 2 }>,
+    large: Transform<BANDS, { BANDS / 2 }>,
+    /// Moves the phase of each band of the input: the factors for the real and the imaginary part.
+    twist: [LowColumn; 2],
     /// Moves the phase of each band of an output with the same rate.
-    late: [Complex; LOW_BANDS],
+    late: LowColumn,
+}
+
+/// The last values of the filter for an output. There are 10 parts with two values for each band.
+pub(crate) struct JoinHistory {
+    values: Vec<f32>,
+    /// The part that came last. The one before it follows, and the first part comes after the last.
+    newest: usize,
+}
+
+const PARTS: usize = 10;
+
+impl JoinHistory {
+    /// The state before the first sample.
+    pub fn new(bands: usize) -> Self {
+        JoinHistory { values: vec![0.0; 2 * PARTS * bands], newest: 0 }
+    }
 }
 
 impl Subbands {
     pub fn new() -> Self {
-        let turn = |samples: f64, scale: f64| {
-            std::array::from_fn(|k| {
-                Complex::from_angle(-PI / 32.0 * samples * (k as f64 + 0.5), scale)
-            })
+        let turn = |k: usize, samples: f64, scale: f64| {
+            Complex::from_angle(-PI / 32.0 * samples * (k as f64 + 0.5), scale)
         };
-        Subbands {
-            window: window(),
-            small: Transform::new(LOW_BANDS),
-            large: Transform::new(BANDS),
-            // The factor of 2 is part of the format, and 32 undoes the scale of the transform.
-            twist: turn(0.75, 2.0 * 32.0),
-            late: turn(0.25, 1.0),
-        }
-    }
-
-    /// Splits the next 32 samples into bands. The upper half of the bands stays empty.
-    ///
-    /// `history` has the 288 samples before them.
-    pub fn split(&self, history: &mut Vec<f32>, samples: &[f32]) -> Column {
-        history.extend_from_slice(samples);
-        let mut folded = [0.0; 64];
-        for (i, (sample, window)) in
-            history.iter().rev().zip(self.window.iter().step_by(2)).enumerate()
-        {
-            folded[i % 64] += sample * window;
-        }
-        history.drain(..LOW_BANDS);
-
-        let (low, high) = folded.split_at(32);
-        let parts = [low, high].map(|half| (self.small.cosines(half), self.small.sines(half)));
-        let [(low_re, low_im), (high_re, high_im)] = parts;
-        let mut column = [Complex::default(); BANDS];
+        let mut twist = [LowColumn::ZERO; 2];
+        let mut late = LowColumn::ZERO;
         for k in 0..LOW_BANDS {
-            // The second half is a quarter of a turn ahead, or behind in every other band.
+            // The factor of 2 is part of the format, and 32 undoes the scale of the transform.
+            let Complex { re, im } = turn(k, 0.75, 2.0 * 32.0);
+            twist[0].set(k, Complex { re, im });
+            // The imaginary part changes its sign in every other band.
             let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let sum =
-                Complex { re: low_re[k] - sign * high_im[k], im: low_im[k] + sign * high_re[k] };
-            column[k] = sum.times(self.twist[k]);
+            twist[1].set(k, Complex { re: -im * sign, im: re * sign });
+            late.set(k, turn(k, 0.25, 1.0));
         }
-        column
+        Subbands {
+            split_window: std::array::from_fn(|part| {
+                std::array::from_fn(|i| window(2 * (64 * (4 - part) + 63 - i)))
+            }),
+            join_windows: [2, 1].map(|step| (0..640).step_by(step).map(window).collect()),
+            small: Transform::new(),
+            large: Transform::new(),
+            twist,
+            late,
+        }
     }
 
-    /// Makes 64 samples from a sample of each band, or 32 when only the lower half is used.
-    ///
-    /// `history` has the last 1280 values of the filter, or 640. The newest are first.
-    pub fn join(&self, history: &mut Vec<f32>, column: &Column, samples: &mut [f32]) {
-        let bands = samples.len();
-        let transform = if bands == BANDS { &self.large } else { &self.small };
-        let mut values = column[..bands].to_vec();
-        if bands == LOW_BANDS {
-            // With half the samples, the filter is a quarter of a sample early.
-            values.iter_mut().zip(&self.late).for_each(|(value, turn)| *value = value.times(*turn));
-        }
-        let re: Vec<f32> = values.iter().map(|value| value.re).collect();
-        let im: Vec<f32> = values.iter().map(|value| value.im).collect();
-        let (cosines, sines) = (transform.cosines(&re), transform.sines(&im));
-        history.truncate(18 * bands);
-        // The transform divides by the number of bands, but the format always by 64.
-        let scale = bands as f32 / BANDS as f32;
-        let newest = (0..bands)
-            .map(|n| (sines[n] - cosines[n]) * scale)
-            .chain((0..bands).rev().map(|n| (cosines[n] + sines[n]) * scale));
-        history.splice(..0, newest);
-
-        let step = BANDS / bands;
-        for (k, sample) in samples.iter_mut().enumerate() {
-            *sample = 0.0;
-            for n in 0..5 {
-                let (first, second) = (k + 2 * n * bands, k + (2 * n + 1) * bands);
-                *sample += history[k + 4 * n * bands] * self.window[first * step];
-                *sample += history[k + (4 * n + 3) * bands] * self.window[second * step];
+    /// Splits 32 samples into bands. They are the last ones in `samples`, after the ones before.
+    pub fn split(&self, samples: &[f32; BEFORE + LOW_BANDS], column: &mut LowColumn) {
+        let mut folded = [0.0; 64];
+        for (samples, window) in samples.chunks_exact(64).zip(&self.split_window) {
+            for ((sum, sample), factor) in folded.iter_mut().zip(samples).zip(window) {
+                *sum += sample * factor;
             }
         }
+        let (low, high) = folded.split_at(LOW_BANDS);
+        let (mut first, mut second) = ([0.0; LOW_BANDS], [0.0; LOW_BANDS]);
+        for i in 0..LOW_BANDS {
+            first[i] = high[31 - i] - low[i];
+            second[i] = high[i] + low[31 - i];
+        }
+        let (mut re, mut im) = ([0.0; LOW_BANDS], [0.0; LOW_BANDS]);
+        self.small.cosines(&first, &mut re);
+        self.small.cosines(&second, &mut im);
+        let [a, b] = &self.twist;
+        for k in 0..LOW_BANDS {
+            column.re[k] = re[k] * a.re[k] + im[k] * b.re[k];
+            column.im[k] = re[k] * a.im[k] + im[k] * b.im[k];
+        }
+    }
+
+    /// Makes 64 samples from a sample of each band, or 32 when only the lower half is used. They
+    /// are from -1 to 1.
+    pub fn join(&self, history: &mut JoinHistory, column: &Column, samples: &mut [f32]) {
+        if samples.len() == BANDS {
+            join(&self.large, &self.join_windows[1], history, &column.re, &column.im, samples);
+        } else {
+            // With half the samples, the filter is a quarter of a sample early.
+            let mut turned = LowColumn::ZERO;
+            for k in 0..LOW_BANDS {
+                let (re, im) = (self.late.re[k], self.late.im[k]);
+                turned.re[k] = column.re[k] * re - column.im[k] * im;
+                turned.im[k] = column.re[k] * im + column.im[k] * re;
+            }
+            join(&self.small, &self.join_windows[0], history, &turned.re, &turned.im, samples);
+        }
     }
 }
 
-/// The state of [`Subbands::split`] before the first sample.
-pub(crate) fn split_history() -> Vec<f32> {
-    vec![0.0; 288]
-}
+fn join<const SIZE: usize, const HALF: usize>(
+    transform: &Transform<SIZE, HALF>,
+    window: &[f32],
+    history: &mut JoinHistory,
+    re: &[f32; SIZE],
+    im: &[f32; SIZE],
+    samples: &mut [f32],
+) {
+    // The transform divides by the number of bands, but the format always by 64. It has the loudest
+    // sample at 32768.
+    let scale = SIZE as f32 / BANDS as f32 / 32768.0;
+    let mut reversed = *im;
+    reversed.reverse();
+    let (mut cosines, mut sines) = ([0.0; SIZE], [0.0; SIZE]);
+    transform.cosines(re, &mut cosines);
+    // With the input from back to front, the results are those of sines, but every other one has
+    // the wrong sign.
+    transform.cosines(&reversed, &mut sines);
+    sines.iter_mut().skip(1).step_by(2).for_each(|value| *value = -*value);
 
-/// The state of [`Subbands::join`] before the first sample, for so many bands.
-pub(crate) fn join_history(bands: usize) -> Vec<f32> {
-    vec![0.0; 20 * bands]
+    history.newest = (history.newest + PARTS - 1) % PARTS;
+    let newest = &mut history.values[2 * SIZE * history.newest..][..2 * SIZE];
+    let (low, high) = newest.split_at_mut(SIZE);
+    for i in 0..SIZE {
+        low[i] = (sines[i] - cosines[i]) * scale;
+        high[i] = (cosines[SIZE - 1 - i] + sines[SIZE - 1 - i]) * scale;
+    }
+
+    samples.fill(0.0);
+    for (i, window) in window.chunks_exact(SIZE).enumerate() {
+        // The parts take turns with their first and second half.
+        let start = 2 * SIZE * ((history.newest + i) % PARTS) + SIZE * (i % 2);
+        let values = &history.values[start..start + SIZE];
+        for ((sample, value), factor) in samples.iter_mut().zip(values).zip(window) {
+            *sample += value * factor;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -127,15 +171,19 @@ mod tests {
     /// A tone goes through both filters.
     fn through(bands: usize) {
         let filters = Subbands::new();
-        let (mut before, mut after) = (split_history(), join_history(bands));
+        let mut after = JoinHistory::new(bands);
         let step = 0.3;
-        let input: Vec<f32> = (0..3200).map(|i| (i as f32 * step).sin() * 1000.0).collect();
+        let input: Vec<f32> = (0..3488).map(|i| (i as f32 * step).sin() * 1000.0).collect();
         let mut output = Vec::new();
-        for samples in input.chunks_exact(LOW_BANDS) {
-            let column = filters.split(&mut before, samples);
+        for samples in input.windows(BEFORE + LOW_BANDS).step_by(LOW_BANDS) {
+            let mut low = LowColumn::ZERO;
+            filters.split(samples.try_into().unwrap(), &mut low);
+            let mut column = Column::ZERO;
+            column.re[..LOW_BANDS].copy_from_slice(&low.re);
+            column.im[..LOW_BANDS].copy_from_slice(&low.im);
             let mut samples = vec![0.0; bands];
             filters.join(&mut after, &column, &mut samples);
-            output.extend(samples);
+            output.extend(samples.iter().map(|sample| sample * 32768.0));
         }
         // Compare with the same tone at the rate of the output, with any delay.
         let ratio = (bands / LOW_BANDS) as f32;
