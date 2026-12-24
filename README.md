@@ -25,7 +25,8 @@ the decoder is different, as it is random. Damaged files give errors, and never 
 Parametric stereo is the baseline version of the format. It leaves out the differences in phase, and
 uses 20 bands when a file has 34. The samples of files that have these differ more from FFmpeg.
 
-What comes next: make it faster, and use less memory.
+What comes next: make it faster, and use less memory. xHE-AAC (USAC) may follow
+later.
 
 AAC Main, SSR, LTP, LD, ELD and USAC, and AAC-LC with 960 samples in a block, are not supported.
 
