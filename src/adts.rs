@@ -1,10 +1,8 @@
 //! Splits ADTS streams, the usual content of `.aac` files, into packets.
 
 use crate::bits::BitReader;
+use crate::config::{AudioConfig, SAMPLE_RATES};
 use crate::error::{DecodeError, Result};
-
-const SAMPLE_RATES: [u32; 13] =
-    [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
 /// One packet of an ADTS stream, without its header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,8 +15,17 @@ pub struct AdtsPacket<'a> {
     pub channel_configuration: u8,
     /// How many blocks of audio the packet holds, 1 to 4.
     pub blocks: u8,
-    /// The compressed audio. With a checksum and several blocks, checksums are still in between.
+    /// Whether there are checksums. With several blocks, each one has its own at its end.
+    pub checksum: bool,
+    /// The compressed audio.
     pub data: &'a [u8],
+}
+
+impl AdtsPacket<'_> {
+    /// The settings to make a [`Decoder`](crate::Decoder) with.
+    pub fn config(&self) -> Result<AudioConfig> {
+        AudioConfig::from_adts(self.sample_rate, self.channel_configuration)
+    }
 }
 
 /// Goes through the packets of an ADTS stream.
@@ -30,13 +37,9 @@ pub struct AdtsReader<'a> {
 }
 
 impl<'a> AdtsReader<'a> {
-    /// Starts at the beginning of `file`. ID3v2 tags in front of the audio are skipped.
+    /// Starts at the beginning of `file`. ID3 tags are skipped.
     pub fn new(file: &'a [u8]) -> Self {
-        let mut rest = file;
-        while let Some(size) = id3_size(rest) {
-            rest = rest.get(size..).unwrap_or(&[]);
-        }
-        AdtsReader { rest }
+        AdtsReader { rest: file }
     }
 }
 
@@ -44,6 +47,9 @@ impl<'a> Iterator for AdtsReader<'a> {
     type Item = Result<AdtsPacket<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        while let Some(size) = id3_size(self.rest) {
+            self.rest = self.rest.get(size..).unwrap_or(&[]);
+        }
         // An ID3v1 tag at the end of the file is 128 bytes long.
         if self.rest.is_empty() || (self.rest.len() == 128 && self.rest.starts_with(b"TAG")) {
             return None;
@@ -54,7 +60,7 @@ impl<'a> Iterator for AdtsReader<'a> {
                 Some(Ok(packet))
             }
             Err(error) => {
-                let next = (1..self.rest.len()).find(|&i| read_packet(&self.rest[i..]).is_ok());
+                let next = (1..self.rest.len()).find(|&i| starts_well(&self.rest[i..]));
                 self.rest = next.map_or(&[], |i| &self.rest[i..]);
                 Some(Err(error))
             }
@@ -72,7 +78,7 @@ fn read_packet(data: &[u8]) -> Result<(AdtsPacket<'_>, &[u8])> {
     if bits.bits(2)? != 0 {
         return Err(DecodeError::Invalid("the layer of a packet is not 0"));
     }
-    let no_checksum = bits.flag()?;
+    let checksum = !bits.flag()?;
     let object_type = bits.bits(2)? as u8 + 1;
     let sample_rate = *SAMPLE_RATES
         .get(bits.bits(4)? as usize)
@@ -85,14 +91,26 @@ fn read_packet(data: &[u8]) -> Result<(AdtsPacket<'_>, &[u8])> {
     let blocks = bits.bits(2)? as u8 + 1;
 
     // The checksum part also has the position of every block but the first.
-    let header = if no_checksum { 7 } else { 7 + 2 * usize::from(blocks) };
+    let header = if checksum { 7 + 2 * usize::from(blocks) } else { 7 };
     if size < header {
         return Err(DecodeError::Invalid("a packet is smaller than its header"));
     }
     let packet = data.get(..size).ok_or(DecodeError::Invalid("the last packet is cut off"))?;
     let data_after = &data[size..];
     let data = &packet[header..];
-    Ok((AdtsPacket { object_type, sample_rate, channel_configuration, blocks, data }, data_after))
+    let packet =
+        AdtsPacket { object_type, sample_rate, channel_configuration, blocks, checksum, data };
+    Ok((packet, data_after))
+}
+
+/// Whether `data` starts with a packet, and something that fits comes after it.
+fn starts_well(data: &[u8]) -> bool {
+    match read_packet(data) {
+        Ok((_, [])) => true,
+        Ok((_, [0xff, next, ..])) => next & 0xf6 == 0xf0,
+        Ok((_, rest)) => rest.starts_with(b"ID3") || rest.starts_with(b"TAG"),
+        Err(_) => id3_size(data).is_some(),
+    }
 }
 
 /// The size of the ID3v2 tag at the start of `data`, if there is one.

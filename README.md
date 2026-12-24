@@ -7,4 +7,62 @@
 
 # aac-tracer
 
-An AAC audio library in Rust. It is at the very start: there is no code here yet.
+An AAC audio decoder in pure Rust, with no dependencies and no unsafe code.
+
+## Status
+
+In development. What works:
+
+- AAC-LC, the usual kind of AAC, with 8000 to 96000 Hz and up to 8 channels
+- Reading `.aac` files (ADTS), and packets from containers such as MP4 and Matroska
+
+The sound is the same as with FFmpeg in the AAC-LC files of its test suite. The samples differ by 1
+at most when both are rounded to 16 bits. Only noise that the format leaves to the decoder is
+different, as it is random. Damaged files give errors, and never a panic.
+
+What comes next:
+
+- HE-AAC. For now, these files play without their high frequencies, and version 2 as mono.
+- Make it faster, and use less memory
+
+AAC Main, SSR, LTP, LD, ELD and USAC, and AAC-LC with 960 samples in a block, are not supported.
+
+## Use
+
+```rust
+use aac_tracer::{AdtsReader, Decoder};
+
+let mut decoder = None;
+for packet in AdtsReader::new(&file) {
+    let packet = packet?;
+    if decoder.is_none() {
+        decoder = Some(Decoder::new(packet.config()?));
+    }
+    for frame in decoder.as_mut().unwrap().decode_adts(&packet)? {
+        for (speaker, samples) in frame.speakers().iter().zip(frame.channels()) {
+            // The samples of a channel, as `f32` from -1 to 1
+        }
+    }
+}
+```
+
+For MP4 and Matroska, a demuxer gives the packets, and the settings for `AudioConfig::new`.
+
+The example `aacdec` turns `.aac` and `.m4a` files into WAV files:
+
+```
+cargo run --release --example aacdec -- input.m4a output.wav
+```
+
+## Origin
+
+The decoder is new code. How the format works was learned from the AAC decoder that PacketVideo
+made for Android. The tables in `src/tables` are taken from it.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
+
+The files in `src/tables` are an exception. They are Copyright (C) 1998-2009 PacketVideo, and
+licensed under the Apache License, Version 2.0 only.
