@@ -19,6 +19,21 @@ pub struct AudioConfig {
     pub(crate) rate_index: usize,
     /// Is not there when the packets describe the layout themselves.
     pub(crate) layout: Option<Layout>,
+    pub(crate) highs: HighsConfig,
+}
+
+/// What the settings say about the high frequencies of HE-AAC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HighsConfig {
+    /// Nothing. The packets may have them anyway.
+    Unknown,
+    Missing,
+    Present {
+        /// Whether the output has twice the sample rate of the core.
+        doubled: bool,
+        /// Whether there is parametric stereo. If not, the packets may have it anyway.
+        stereo: bool,
+    },
 }
 
 const LC: u32 = 2;
@@ -33,9 +48,14 @@ impl AudioConfig {
         let mut object_type = read_object_type(&mut bits)?;
         let (sample_rate, rate_index) = read_sample_rate(&mut bits)?;
         let channel_configuration = bits.bits(4)? as u8;
+        let mut highs = HighsConfig::Unknown;
         if object_type == SBR || object_type == PARAMETRIC_STEREO {
             // The rate that is played, and the type of the part below it.
-            read_sample_rate(&mut bits)?;
+            let (output_rate, _) = read_sample_rate(&mut bits)?;
+            highs = HighsConfig::Present {
+                doubled: output_rate != sample_rate,
+                stereo: object_type == PARAMETRIC_STEREO,
+            };
             object_type = read_object_type(&mut bits)?;
         }
         if object_type != LC {
@@ -60,7 +80,11 @@ impl AudioConfig {
             0 => Some(Layout::read(&mut bits)?),
             number => Some(Layout::from_number(number)?),
         };
-        Ok(AudioConfig { sample_rate, rate_index, layout })
+        if highs == HighsConfig::Unknown {
+            // Old decoders do not look at what follows, so nothing here is an error.
+            highs = read_extension(&mut bits, sample_rate).unwrap_or(HighsConfig::Unknown);
+        }
+        Ok(AudioConfig { sample_rate, rate_index, layout, highs })
     }
 
     /// The settings in the header of an ADTS packet.
@@ -69,8 +93,22 @@ impl AudioConfig {
             0 => None,
             number => Some(Layout::from_number(number)?),
         };
-        Ok(AudioConfig { sample_rate, rate_index: rate_index(sample_rate), layout })
+        let rate_index = rate_index(sample_rate);
+        Ok(AudioConfig { sample_rate, rate_index, layout, highs: HighsConfig::Unknown })
     }
+}
+
+/// Reads what HE-AAC adds after the settings of plain AAC.
+fn read_extension(bits: &mut BitReader, sample_rate: u32) -> Result<HighsConfig> {
+    if bits.bits(11)? != 0x2b7 || read_object_type(bits)? != SBR {
+        return Ok(HighsConfig::Unknown);
+    }
+    if !bits.flag()? {
+        return Ok(HighsConfig::Missing);
+    }
+    let (output_rate, _) = read_sample_rate(bits)?;
+    let stereo = bits.bits(11).is_ok_and(|mark| mark == 0x548) && bits.flag()?;
+    Ok(HighsConfig::Present { doubled: output_rate != sample_rate, stereo })
 }
 
 fn read_object_type(bits: &mut BitReader) -> Result<u32> {
@@ -113,6 +151,16 @@ mod tests {
         let extended = AudioConfig::new(&[0x2b, 0x11, 0x88, 0x00]).unwrap();
         assert_eq!((extended.sample_rate, extended.rate_index), (24000, 6));
         assert_eq!(plain.layout, extended.layout);
+        assert_eq!(plain.highs, HighsConfig::Unknown);
+        let present = HighsConfig::Present { doubled: true, stereo: false };
+        assert_eq!(extended.highs, present);
+        // The same, but with 24000 Hz first and the rest after it: 00010 0110 0010 000,
+        // 01010110111 00101 1 0011
+        let compatible = AudioConfig::new(&[0x13, 0x10, 0x56, 0xe5, 0x98]).unwrap();
+        assert_eq!((compatible.sample_rate, compatible.highs), (24000, present));
+        // And with a mark for parametric stereo: 10101001000 1
+        let stereo = AudioConfig::new(&[0x13, 0x08, 0x56, 0xe5, 0x9d, 0x48, 0x80]).unwrap();
+        assert_eq!(stereo.highs, HighsConfig::Present { doubled: true, stereo: true });
     }
 
     #[test]

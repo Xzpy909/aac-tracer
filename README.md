@@ -14,16 +14,18 @@ An AAC audio decoder in pure Rust, with no dependencies and no unsafe code.
 In development. What works:
 
 - AAC-LC, the usual kind of AAC, with 8000 to 96000 Hz and up to 8 channels
+- HE-AAC version 1 and 2, with high frequencies (SBR) and stereo from one channel (parametric
+  stereo)
 - Reading `.aac` files (ADTS), and packets from containers such as MP4 and Matroska
 
-The sound is the same as with FFmpeg in the AAC-LC files of its test suite. The samples differ by 1
-at most when both are rounded to 16 bits. Only noise that the format leaves to the decoder is
-different, as it is random. Damaged files give errors, and never a panic.
+The sound is the same as with FFmpeg in the AAC-LC and HE-AAC version 1 files of its test suite. The
+samples differ by 1 at most when both are rounded to 16 bits. Only noise that the format leaves to
+the decoder is different, as it is random. Damaged files give errors, and never a panic.
 
-What comes next:
+Parametric stereo is the baseline version of the format. It leaves out the differences in phase, and
+uses 20 bands when a file has 34. The samples of files that have these differ more from FFmpeg.
 
-- HE-AAC. For now, these files play without their high frequencies, and version 2 as mono.
-- Make it faster, and use less memory
+What comes next: make it faster, and use less memory.
 
 AAC Main, SSR, LTP, LD, ELD and USAC, and AAC-LC with 960 samples in a block, are not supported.
 

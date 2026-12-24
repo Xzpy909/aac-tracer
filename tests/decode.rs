@@ -8,6 +8,9 @@ mod mp4;
 const STEREO: &[u8] = include_bytes!("data/stereo.aac");
 const MONO: &[u8] = include_bytes!("data/mono.aac");
 const NOISE: &[u8] = include_bytes!("data/noise.aac");
+/// HE-AAC version 1 and 2. The low frequencies are from an encoder, and the rest is random.
+const EXTENDED: &[u8] = include_bytes!("data/extended.aac");
+const PARAMETRIC: &[u8] = include_bytes!("data/parametric.aac");
 const SURROUND: &[u8] = include_bytes!("data/surround.m4a");
 
 fn decode_adts(file: &[u8]) -> Vec<Result<Vec<Frame>, DecodeError>> {
@@ -30,11 +33,16 @@ fn samples(file: &[u8]) -> Vec<i16> {
 
 /// The expected files were made with FFmpeg.
 fn check(file: &[u8], expected: &[u8]) {
+    check_after(0, file, expected);
+}
+
+/// Like `check`, but leaves out the first samples.
+fn check_after(start: usize, file: &[u8], expected: &[u8]) {
     let samples = samples(file);
     let expected: Vec<i16> =
         expected.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
     assert_eq!(samples.len(), expected.len());
-    for (i, (a, b)) in samples.iter().zip(&expected).enumerate() {
+    for (i, (a, b)) in samples.iter().zip(&expected).enumerate().skip(start) {
         assert!(a.abs_diff(*b) <= 1, "sample {i} is {a} and not {b}");
     }
 }
@@ -47,6 +55,22 @@ fn stereo() {
 #[test]
 fn mono() {
     check(MONO, include_bytes!("data/mono.s16"));
+}
+
+#[test]
+fn high_frequencies() {
+    check(EXTENDED, include_bytes!("data/extended.s16"));
+    let frame = &decode_adts(EXTENDED).remove(0).unwrap()[0];
+    assert_eq!((frame.sample_rate(), frame.channels()[0].len()), (22050, 2048));
+}
+
+#[test]
+fn stereo_from_one_channel() {
+    // FFmpeg starts the stereo image from silence, so the first block is not the same.
+    check_after(2 * 2048, PARAMETRIC, include_bytes!("data/parametric.s16"));
+    let frame = &decode_adts(PARAMETRIC).remove(0).unwrap()[0];
+    assert_eq!(frame.speakers(), [Speaker::FrontLeft, Speaker::FrontRight]);
+    assert_eq!((frame.sample_rate(), frame.channels()[1].len()), (48000, 2048));
 }
 
 #[test]
@@ -103,7 +127,7 @@ fn rounds() -> usize {
 #[test]
 fn damaged_files_do_not_panic() {
     let mut random = Random(1);
-    for file in [STEREO, MONO, NOISE] {
+    for file in [STEREO, MONO, NOISE, EXTENDED, PARAMETRIC] {
         for _ in 0..rounds() {
             let mut damaged = file.to_vec();
             for _ in 0..=random.below(30) {

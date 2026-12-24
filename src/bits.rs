@@ -2,6 +2,7 @@
 
 use crate::error::{DecodeError, Result};
 use crate::tables::huffman::Codes;
+use crate::tables::trees::Tree;
 
 /// Reads bits from the highest to the lowest bit of each byte.
 #[derive(Clone)]
@@ -53,6 +54,18 @@ impl<'a> BitReader<'a> {
             index += count;
         }
         Err(DecodeError::Invalid("a code does not exist"))
+    }
+
+    /// Reads a Huffman code for a number with a sign.
+    pub fn number(&mut self, tree: &Tree) -> Result<i32> {
+        let mut row = 0;
+        loop {
+            let next = i32::from(tree[row][usize::from(self.flag()?)]);
+            match usize::try_from(next) {
+                Ok(next) => row = next,
+                Err(_) => return Ok(next + 64),
+            }
+        }
     }
 
     pub fn skip(&mut self, bits: usize) -> Result<()> {

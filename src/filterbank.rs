@@ -156,7 +156,7 @@ fn bessel(x: f64) -> f64 {
 }
 
 /// The inverse modified cosine transform, from `size` values to twice as many samples.
-struct Transform {
+pub(crate) struct Transform {
     size: usize,
     /// Factors around the Fourier transform. They also hold the scale.
     twist: Vec<Complex>,
@@ -165,17 +165,17 @@ struct Transform {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Complex {
-    re: f32,
-    im: f32,
+pub(crate) struct Complex {
+    pub re: f32,
+    pub im: f32,
 }
 
 impl Complex {
-    fn from_angle(angle: f64, scale: f64) -> Self {
+    pub fn from_angle(angle: f64, scale: f64) -> Self {
         Complex { re: (angle.cos() * scale) as f32, im: (angle.sin() * scale) as f32 }
     }
 
-    fn times(self, other: Self) -> Self {
+    pub fn times(self, other: Self) -> Self {
         Complex {
             re: self.re * other.re - self.im * other.im,
             im: self.re * other.im + self.im * other.re,
@@ -184,7 +184,7 @@ impl Complex {
 }
 
 impl Transform {
-    fn new(size: usize) -> Self {
+    pub fn new(size: usize) -> Self {
         // The format wants a factor of 1 / size for the whole transform. It is applied twice.
         let scale = (1.0 / size as f64).sqrt();
         let angle = |i: usize| -PI * (8 * i + 1) as f64 / (8 * size) as f64;
@@ -200,8 +200,21 @@ impl Transform {
     fn run(&self, input: &[f32], output: &mut [f32]) {
         let size = self.size;
         let half = size / 2;
-        // A cosine transform of type 4, by means of a Fourier transform with half the size
-        let mut points: Vec<Complex> = (0..half)
+        let cosines = self.cosines(input);
+        // The symmetries of the cosines give the other samples.
+        for i in 0..half {
+            output[i] = cosines[half + i];
+            output[size - 1 - i] = -cosines[half + i];
+            output[size + i] = -cosines[half - 1 - i];
+            output[2 * size - 1 - i] = -cosines[half - 1 - i];
+        }
+    }
+
+    /// A cosine transform of type 4, divided by its size.
+    pub fn cosines(&self, input: &[f32]) -> Vec<f32> {
+        let size = self.size;
+        // It is made from a Fourier transform with half the size.
+        let mut points: Vec<Complex> = (0..size / 2)
             .map(|i| Complex { re: input[2 * i], im: input[size - 1 - 2 * i] }.times(self.twist[i]))
             .collect();
         self.fourier(&mut points);
@@ -211,13 +224,15 @@ impl Transform {
             cosines[2 * i] = point.re;
             cosines[size - 1 - 2 * i] = -point.im;
         }
-        // The symmetries of the cosines give the other samples.
-        for i in 0..half {
-            output[i] = cosines[half + i];
-            output[size - 1 - i] = -cosines[half + i];
-            output[size + i] = -cosines[half - 1 - i];
-            output[2 * size - 1 - i] = -cosines[half - 1 - i];
-        }
+        cosines
+    }
+
+    /// The same with sines.
+    pub fn sines(&self, input: &[f32]) -> Vec<f32> {
+        let reversed: Vec<f32> = input.iter().rev().copied().collect();
+        let mut sines = self.cosines(&reversed);
+        sines.iter_mut().skip(1).step_by(2).for_each(|value| *value = -*value);
+        sines
     }
 
     fn fourier(&self, points: &mut [Complex]) {

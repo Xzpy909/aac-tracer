@@ -34,9 +34,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let seconds = start.elapsed().as_secs_f64();
 
-    let first = output.first.as_ref().ok_or("there is no sound")?;
-    println!("{} Hz, {:?}", first.sample_rate(), first.speakers());
-    println!("{} frames and {} errors in {seconds:.3} seconds", output.frames, output.errors);
+    let last = output.frames.last().ok_or("there is no sound")?;
+    println!("{} Hz, {:?}", last.sample_rate(), last.speakers());
+    println!("{} frames and {} errors in {seconds:.3} seconds", output.frames.len(), output.errors);
     if let Some(path) = arguments.next() {
         std::fs::write(path, output.wav())?;
     }
@@ -45,25 +45,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 #[derive(Default)]
 struct Output {
-    first: Option<Frame>,
-    frames: usize,
+    frames: Vec<Frame>,
     errors: usize,
-    samples: Vec<u8>,
 }
 
 impl Output {
     fn add(&mut self, result: Result<Vec<Frame>, DecodeError>) {
         match result {
-            Ok(frames) => {
-                for frame in frames {
-                    self.frames += 1;
-                    self.samples.extend(frame.to_i16().iter().flat_map(|s| s.to_le_bytes()));
-                    self.first.get_or_insert(frame);
-                }
-            }
+            Ok(frames) => self.frames.extend(frames),
             Err(error) => {
                 if self.errors == 0 {
-                    eprintln!("after {} frames: {error}", self.frames);
+                    eprintln!("after {} frames: {error}", self.frames.len());
                 }
                 self.errors += 1;
             }
@@ -71,20 +63,41 @@ impl Output {
     }
 
     fn wav(&self) -> Vec<u8> {
-        let first = self.first.as_ref().expect("there is a frame");
-        let channels = first.channels().len() as u16;
-        let size = self.samples.len() as u32;
-        let mut wav = Vec::with_capacity(44 + self.samples.len());
+        let last = self.frames.last().expect("there is a frame");
+        let (rate, channels) = (last.sample_rate(), last.channels().len());
+        let samples: Vec<u8> = self
+            .frames
+            .iter()
+            .flat_map(|frame| adapt(frame, rate, channels))
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let size = samples.len() as u32;
+        let mut wav = Vec::with_capacity(44 + samples.len());
         wav.extend(b"RIFF");
         wav.extend((size + 36).to_le_bytes());
         wav.extend(b"WAVEfmt \x10\0\0\0\x01\0");
-        wav.extend(channels.to_le_bytes());
-        wav.extend(first.sample_rate().to_le_bytes());
-        wav.extend((first.sample_rate() * u32::from(channels) * 2).to_le_bytes());
-        wav.extend((channels * 2).to_le_bytes());
+        wav.extend((channels as u16).to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * channels as u32 * 2).to_le_bytes());
+        wav.extend((channels as u16 * 2).to_le_bytes());
         wav.extend(b"\x10\0data");
         wav.extend(size.to_le_bytes());
-        wav.extend(&self.samples);
+        wav.extend(&samples);
         wav
     }
+}
+
+/// HE-AAC can start as plain AAC. This gives the first frames the form of the others, by repeating
+/// samples and channels.
+fn adapt(frame: &Frame, rate: u32, channels: usize) -> Vec<i16> {
+    if (frame.sample_rate(), frame.channels().len()) == (rate, channels) {
+        return frame.to_i16();
+    }
+    let samples = frame.to_i16();
+    let repeat = (rate / frame.sample_rate()).max(1) as usize;
+    let columns = samples.chunks_exact(frame.channels().len());
+    columns
+        .flat_map(|column| std::iter::repeat_n(column, repeat))
+        .flat_map(|column| column.iter().cycle().take(channels).copied())
+        .collect()
 }

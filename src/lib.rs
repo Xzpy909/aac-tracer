@@ -37,8 +37,11 @@ mod decoder;
 mod error;
 mod filterbank;
 mod frame;
+mod highs;
+mod parametric;
 mod shaping;
 mod stereo;
+mod subbands;
 mod tables;
 
 pub use adts::{AdtsPacket, AdtsReader};
