@@ -7,8 +7,9 @@
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
 use crate::filterbank::{Complex, Values};
-use crate::highs::sound::{COLUMNS, EXTRA};
-use crate::subbands::{Column, BANDS};
+use crate::highs::sound::COLUMNS;
+use crate::pieces::{join, Divider, ALL, DIVIDED, PIECES};
+use crate::subbands::Column;
 use crate::tables::trees::{self, Tree};
 use std::f64::consts::PI;
 
@@ -17,36 +18,14 @@ const PARTS: usize = 20;
 /// The most values that a stream can have for the bands.
 const FINEST: usize = 34;
 
-/// Subbands that are divided further.
-const DIVIDED: usize = 3;
-/// How many pieces that gives.
-const PIECES: usize = 10;
-/// Samples before the current one that this needs. It needs as many after it.
-const REACH: usize = EXTRA;
-
 /// Pieces and subbands that have the long filters. Those above are only delayed.
 const FILTERED: usize = PIECES + 23 - DIVIDED;
-/// The number of pieces and subbands together. The pieces are first.
-const ALL: usize = PIECES + BANDS - DIVIDED;
-
 /// The middle of each piece, in eighths of a subband. Those below 0 belong to the lowest subband.
 const PIECE_CENTERS: [i32; PIECES] = [1, 3, 5, 7, -3, -1, 14, 10, 18, 22];
 /// The band of each piece.
 const PIECE_PARTS: [usize; PIECES] = [0, 1, 2, 3, 1, 0, 5, 4, 6, 7];
 /// Where the bands from number 8 on start, in subbands.
 const BORDERS: [usize; PARTS - 8] = [3, 4, 5, 6, 7, 8, 9, 11, 14, 18, 23, 35];
-
-/// The first half of the filters that divide subbands, with the middle.
-const EIGHT: [f64; 7] = [
-    0.00746082949812,
-    0.02270420949825,
-    0.04546865930473,
-    0.07266113929591,
-    0.09885108575264,
-    0.11793710567217,
-    0.125,
-];
-const TWO: [f64; 7] = [0.0, 0.01899487526049, 0.0, -0.07293139167538, 0.0, 0.30596630545168, 0.5];
 
 /// The delays of the three filters after each other, and their factors.
 const DELAYS: [usize; 3] = [3, 4, 5];
@@ -82,26 +61,13 @@ type Mix<T = f32> = [T; 4];
 
 pub(crate) struct Parametric {
     stream: Stream,
-    /// The last samples of the lowest subbands.
-    before: [Values<REACH>; DIVIDED],
+    divider: Divider,
     filters: Filters,
     mixes: Mix<[f32; ALL]>,
-    /// The filters that divide subbands: the factors of each filter, for each sample.
-    eight: [Values<8>; 2 * REACH + 1],
-    two: [f32; 2 * REACH + 1],
 }
 
 impl Parametric {
     pub fn new() -> Self {
-        let mirrored = |half: &[f64; 7], n: usize| half[n.min(2 * REACH - n)];
-        let eight = std::array::from_fn(|n| {
-            let mut factors = Values::ZERO;
-            for k in 0..8 {
-                let angle = -2.0 * PI / 8.0 * (k as f64 + 0.5) * (n as f64 - REACH as f64);
-                factors.set(k, Complex::from_angle(angle, mirrored(&EIGHT, n)));
-            }
-            factors
-        });
         Parametric {
             stream: Stream {
                 loudness: None,
@@ -109,11 +75,9 @@ impl Parametric {
                 last: [[0; FINEST]; 2],
                 envelopes: Vec::new(),
             },
-            before: [Values::ZERO; DIVIDED],
+            divider: Divider::new(),
             filters: Filters::new(),
             mixes: [[1.0; ALL], [0.0; ALL], [1.0; ALL], [0.0; ALL]],
-            eight,
-            two: std::array::from_fn(|n| mirrored(&TWO, n) as f32),
         }
     }
 
@@ -125,16 +89,7 @@ impl Parametric {
     /// Makes the left and the right channel from the subbands of a block, and the samples after it.
     /// Calls `use_columns` with each of their columns.
     pub fn split(&mut self, columns: &[Column], mut use_columns: impl FnMut(&Column, &Column)) {
-        let mut lowest = [Values::<{ REACH + COLUMNS + EXTRA }>::ZERO; DIVIDED];
-        for (k, (lowest, before)) in lowest.iter_mut().zip(&mut self.before).enumerate() {
-            lowest.re[..REACH].copy_from_slice(&before.re);
-            lowest.im[..REACH].copy_from_slice(&before.im);
-            for (i, column) in columns.iter().enumerate() {
-                lowest.set(REACH + i, column.get(k));
-            }
-            before.re.copy_from_slice(&lowest.re[COLUMNS..COLUMNS + REACH]);
-            before.im.copy_from_slice(&lowest.im[COLUMNS..COLUMNS + REACH]);
-        }
+        let lowest = self.divider.collect(columns);
 
         let fine = self.stream.loudness.is_some_and(|mode| mode >= 3);
         let other_mix = self.stream.coherence.is_some_and(|mode| mode >= 3);
@@ -151,52 +106,13 @@ impl Parametric {
                 for (mix, step) in self.mixes.iter_mut().zip(&steps) {
                     mix.iter_mut().zip(step).for_each(|(value, step)| *value += step);
                 }
-                let mut sound = Values::ZERO;
-                self.divide(&lowest, i, &mut sound);
-                sound.re[PIECES..].copy_from_slice(&column.re[DIVIDED..]);
-                sound.im[PIECES..].copy_from_slice(&column.im[DIVIDED..]);
+                let sound = self.divider.divide(&lowest, i, column);
                 let changed = self.filters.run(&sound);
                 let [a, b, c, d] = &self.mixes;
                 use_columns(&mixed(&sound, &changed, a, b), &mixed(&sound, &changed, c, d));
             }
             self.mixes = goals;
             start = end;
-        }
-    }
-
-    /// Divides the lowest subbands into pieces. The current sample is `REACH` after `start`.
-    fn divide<const COUNT: usize>(
-        &self,
-        lowest: &[Values<COUNT>; DIVIDED],
-        start: usize,
-        pieces: &mut Values<ALL>,
-    ) {
-        let range = start..start + 2 * REACH + 1;
-        let samples = |band: usize| {
-            lowest[band].re[range.clone()].iter().zip(&lowest[band].im[range.clone()])
-        };
-        let mut eight = Values::<8>::ZERO;
-        for (factors, (&re, &im)) in self.eight.iter().zip(samples(0)) {
-            for k in 0..8 {
-                eight.re[k] += re * factors.re[k] - im * factors.im[k];
-                eight.im[k] += re * factors.im[k] + im * factors.re[k];
-            }
-        }
-        // Two of the filters let through what others leave out.
-        for (k, piece) in [0, 1, 2, 3, 3, 2, 4, 5].into_iter().enumerate() {
-            pieces.re[piece] += eight.re[k];
-            pieces.im[piece] += eight.im[k];
-        }
-        for (band, values) in lowest.iter().enumerate().skip(1) {
-            let mut sum = Complex::default();
-            for ((re, im), factor) in samples(band).zip(&self.two) {
-                sum.re += re * factor;
-                sum.im += im * factor;
-            }
-            let middle = values.get(start + REACH);
-            pieces.set(4 + 2 * band, sum);
-            let rest = Complex { re: middle.re - sum.re, im: middle.im - sum.im };
-            pieces.set(5 + 2 * band, rest);
         }
     }
 }
@@ -208,14 +124,7 @@ fn mixed(a: &Values<ALL>, b: &Values<ALL>, first: &[f32; ALL], second: &[f32; AL
         sum.re[k] = a.re[k] * first[k] + b.re[k] * second[k];
         sum.im[k] = a.im[k] * first[k] + b.im[k] * second[k];
     }
-    let mut column = Column::ZERO;
-    for k in 0..PIECES {
-        column.re[subband(k)] += sum.re[k];
-        column.im[subband(k)] += sum.im[k];
-    }
-    column.re[DIVIDED..].copy_from_slice(&sum.re[PIECES..]);
-    column.im[DIVIDED..].copy_from_slice(&sum.im[PIECES..]);
-    column
+    join(&sum)
 }
 
 /// The band that each piece and subband belongs to.
@@ -235,16 +144,6 @@ static PART_OF: [usize; ALL] = {
     }
     list
 };
-
-/// The subband that a piece or subband is in.
-fn subband(k: usize) -> usize {
-    match k {
-        0..=5 => 0,
-        6..=7 => 1,
-        8..=9 => 2,
-        _ => k - PIECES + DIVIDED,
-    }
-}
 
 impl Stream {
     fn read(&mut self, bits: &mut BitReader) -> Result<()> {
@@ -555,15 +454,5 @@ mod tests {
         assert_eq!(PART_OF[..12], [0, 1, 2, 3, 1, 0, 5, 4, 6, 7, 8, 9]);
         assert_eq!((PART_OF[ALL - 1], PART_OF[PIECES + 35 - DIVIDED]), (19, 19));
         assert_eq!(PART_OF[PIECES + 34 - DIVIDED], 18);
-        // The pieces add up to the subband they are from.
-        let stereo = Parametric::new();
-        let mut samples = [Values::<{ 2 * REACH + 1 }>::ZERO; DIVIDED];
-        samples.iter_mut().for_each(|band| band.set(REACH, Complex { re: 1.0, im: 2.0 }));
-        let mut pieces = Values::ZERO;
-        stereo.divide(&samples, 0, &mut pieces);
-        for band in 0..DIVIDED {
-            let sum: f32 = (0..PIECES).filter(|&k| subband(k) == band).map(|k| pieces.im[k]).sum();
-            assert!((sum - 2.0).abs() < 1e-6);
-        }
     }
 }

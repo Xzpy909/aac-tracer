@@ -8,6 +8,7 @@ mod config;
 mod numbers;
 mod speech;
 mod stereo;
+mod surround;
 
 pub(crate) use config::{Tools, UsacConfig};
 
@@ -25,7 +26,9 @@ use crate::tables::bands::{bands, Bands};
 use channel::{read_shaping, Channel, ShapingData};
 use config::{read_long, Part};
 use speech::Tools as SpeechTools;
+use std::f32::consts::FRAC_1_SQRT_2;
 use stereo::Stereo;
+use surround::Surround;
 
 /// Decodes the packets of an xHE-AAC stream.
 pub(crate) struct Usac {
@@ -45,6 +48,8 @@ struct State {
     channels: Vec<channel::State>,
     stereo: stereo::State,
     highs: Option<Highs>,
+    /// Is there when both channels are made from one.
+    surround: Option<Surround>,
 }
 
 /// The packets before, which can be repeated in one from which the stream can start.
@@ -71,13 +76,20 @@ impl Usac {
     /// Forgets everything about earlier packets.
     fn restart(&mut self) {
         let with_highs = self.highs.is_some();
-        let new = |channels: usize| State {
-            channels: (0..channels).map(channel::State::new).collect(),
-            stereo: stereo::State::new(),
-            highs: with_highs.then(|| Highs::new(channels, self.config.core_rate, BANDS)),
+        let new = |part: &Part| {
+            let Part::Channels { kind, surround, .. } = part else { return None };
+            let channels = match surround {
+                Some(settings) if settings.rest.is_none() => 1,
+                _ => 1 + usize::from(*kind == ElementKind::Pair),
+            };
+            Some(State {
+                channels: (0..channels).map(channel::State::new).collect(),
+                stereo: stereo::State::new(),
+                highs: with_highs.then(|| Highs::new(channels, self.config.core_rate, BANDS)),
+                surround: surround.map(Surround::new),
+            })
         };
-        self.elements =
-            self.config.layout.elements.iter().map(|element| new(element.channels())).collect();
+        self.elements = self.config.parts.iter().filter_map(new).collect();
         self.ready = false;
     }
 
@@ -144,7 +156,7 @@ impl Usac {
         let mut elements = self.config.layout.elements.iter().zip(&mut self.elements);
         for part in &self.config.parts {
             let (kind, noise, tools) = match *part {
-                Part::Channels { kind, noise, ref highs } => (kind, noise, highs.as_ref()),
+                Part::Channels { kind, noise, ref highs, .. } => (kind, noise, highs.as_ref()),
                 Part::Extension { usual_size, divided, .. } => {
                     let size = read_extension_size(bits, usual_size, divided)?;
                     bits.skip(8 * size)?;
@@ -161,7 +173,9 @@ impl Usac {
                 independent,
             };
             let sound = match kind {
-                ElementKind::Pair => reader.read_pair(bits, state)?.into(),
+                ElementKind::Pair if state.channels.len() == 2 => {
+                    reader.read_pair(bits, state)?.into()
+                }
                 _ => {
                     let low = kind == ElementKind::LowFrequency;
                     vec![reader.read_single(bits, low, state)?]
@@ -169,7 +183,14 @@ impl Usac {
             };
             let sound = match (&mut self.highs, &mut state.highs) {
                 (Some((filters, space)), Some(highs)) => {
-                    read_highs(bits, tools, independent, highs)?;
+                    if let Some(surround) = &mut state.surround {
+                        read_highs(bits, tools, independent, highs, surround.high_channels())?;
+                        surround.read(bits, independent)?;
+                        let sound = make_sides(filters, space, highs, surround, sound);
+                        channels.extend(element.speakers.into_iter().zip(sound));
+                        continue;
+                    }
+                    read_highs(bits, tools, independent, highs, highs.channels())?;
                     let add = |(side, samples): (usize, Vec<f32>)| {
                         add_highs(filters, space, highs, side, &samples)
                     };
@@ -214,9 +235,10 @@ fn read_highs(
     tools: Option<&Tools>,
     independent: bool,
     highs: &mut Highs,
+    channels: usize,
 ) -> Result<()> {
     match tools {
-        Some(tools) => highs.read_usac(bits, tools, independent),
+        Some(tools) => highs.read_usac(bits, channels, tools, independent),
         None => Ok(()), // the channel for low frequencies
     }
 }
@@ -235,6 +257,42 @@ fn add_highs(
         highs.join(side, filters, column, samples);
     }
     sound
+}
+
+/// Makes two channels from one, and adds the high frequencies. The result is from -1 to 1.
+fn make_sides(
+    filters: &Subbands,
+    space: &mut Space,
+    highs: &mut Highs,
+    surround: &mut Surround,
+    mut sound: Vec<Vec<f32>>,
+) -> Vec<Vec<f32>> {
+    let rest = surround.rest();
+    if let ([left, right], Some(true)) = (&mut sound[..], rest.map(|rest| rest.sides)) {
+        for (left, right) in left.iter_mut().zip(right) {
+            let (a, b) = (*left, *right);
+            (*left, *right) = ((a + b) * FRAC_1_SQRT_2, (a - b) * FRAC_1_SQRT_2);
+        }
+    }
+    let highs_last = rest.is_some_and(|rest| rest.highs_last);
+    let mut low = |channel: usize, space: &mut Space, surround: &mut Surround| {
+        highs.split_low(channel, filters, &sound[channel], space);
+        surround.delay(channel, space.new_low())
+    };
+    let rest = rest.map(|_| low(1, space, surround));
+    if highs_last {
+        let mix = low(0, space, surround);
+        surround.split(&mix, rest.as_deref());
+        for side in 0..2 {
+            surround.take_low(side, space.new_low());
+            highs.add_highs(side, space);
+            surround.replace(side, &space.columns);
+        }
+    } else {
+        highs.split(0, filters, &sound[0], space);
+        surround.split(&space.columns, rest.as_deref());
+    }
+    (0..2).map(|side| surround.sound(side, filters)).collect()
 }
 
 /// How to read the channels of an element.

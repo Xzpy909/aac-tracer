@@ -2,6 +2,7 @@
 
 use crate::error::{DecodeError, Result};
 use crate::tables::huffman::Codes;
+use crate::tables::surround::LongTree;
 use crate::tables::trees::Tree;
 
 /// Reads bits from the highest to the lowest bit of each byte.
@@ -96,6 +97,19 @@ impl<'a> BitReader<'a> {
                     self.advance(length)?;
                     return Ok(entry + 64);
                 }
+            }
+        }
+    }
+
+    /// Reads a code of a [`LongTree`]. Gives nothing for the code of the numbers without their own.
+    pub fn long_code(&mut self, tree: &LongTree) -> Result<Option<i32>> {
+        let mut row = 0;
+        loop {
+            let entry = i32::from(tree[2 * row + usize::from(self.flag()?)]);
+            match entry {
+                1.. => row = entry as usize,
+                0 => return Ok(None),
+                _ => return Ok(Some(-1 - entry)),
             }
         }
     }

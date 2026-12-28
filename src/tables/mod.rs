@@ -6,5 +6,6 @@ pub(crate) mod huffman;
 pub(crate) mod speech;
 #[allow(clippy::excessive_precision)]
 pub(crate) mod subbands;
+pub(crate) mod surround;
 pub(crate) mod trees;
 pub(crate) mod usac;

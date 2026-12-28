@@ -76,10 +76,11 @@ impl Highs {
         Ok(None)
     }
 
-    /// Reads the data for a packet of xHE-AAC.
+    /// Reads the data for a packet of xHE-AAC, with so many channels.
     pub fn read_usac(
         &mut self,
         bits: &mut BitReader,
+        channels: usize,
         tools: &Tools,
         independent: bool,
     ) -> Result<()> {
@@ -105,7 +106,7 @@ impl Highs {
         self.change_header(header)?;
         let (header, bands) = self.header.as_ref().expect("the header was just set");
         let form = UsacForm { independent, stretched: tools.stretched, shaped: tools.shaped };
-        self.sides = read_sides(bits, header, bands, &mut self.previous, Some(form))?;
+        self.sides = read_sides(bits, header, bands, &mut self.previous[..channels], Some(form))?;
         Ok(())
     }
 
@@ -130,11 +131,29 @@ impl Highs {
         samples: &[f32],
         space: &mut Space,
     ) {
+        self.split_low(channel, filters, samples, space);
+        self.add_highs(channel, space);
+    }
+
+    /// Splits the samples of the core of a channel into the new low subbands of `space`.
+    pub fn split_low(
+        &mut self,
+        channel: usize,
+        filters: &Subbands,
+        samples: &[f32],
+        space: &mut Space,
+    ) {
+        self.channels[channel].split(filters, samples, space.new_low());
+    }
+
+    /// Makes the columns of `space` from the new low subbands there, and adds the high
+    /// frequencies.
+    pub fn add_highs(&mut self, channel: usize, space: &mut Space) {
         let side = match (&self.header, self.sides.get(channel)) {
             (Some((header, bands)), Some(side)) => Some((side, header, bands)),
             _ => None,
         };
-        self.channels[channel].split(filters, samples, side, space);
+        self.channels[channel].add_highs(side, space);
     }
 
     /// Makes sound from a column.
