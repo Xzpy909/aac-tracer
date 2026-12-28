@@ -2,7 +2,7 @@
 
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
-use crate::subbands::{BANDS, LOW_BANDS};
+use crate::subbands::BANDS;
 use crate::tables::subbands::START_OFFSETS;
 
 /// The most noise bands there can be.
@@ -52,6 +52,13 @@ pub(crate) struct Bands {
     pub noise: Vec<usize>,
     pub limiter: Vec<usize>,
     pub patches: Vec<Patch>,
+    /// Where the second, the third and the fourth harmonics start, and where the last ones end.
+    pub harmonics: Vec<usize>,
+    /// The highest harmonics that are repeated above. The numbers are the subband they come from,
+    /// the one they go to, and how many there are.
+    pub repeats: Vec<(usize, usize, usize)>,
+    /// The same as `limiter`, for harmonics.
+    pub harmonic_limiter: Vec<usize>,
     /// Where the low frequencies end. The high ones can start later, because there may be a gap.
     pub low_end: usize,
     /// The first of all bands, which is below `low_end` if some are not used.
@@ -108,17 +115,20 @@ impl Header {
 }
 
 impl Bands {
-    /// Works out the bands for the rate that comes out, which is twice the rate of the core.
-    pub fn new(header: &Header, rate: u32) -> Result<Self> {
+    /// Works out the bands for the rate that comes out, and the number of subbands of the core.
+    pub fn new(header: &Header, rate: u32, low_bands: usize) -> Result<Self> {
         let tuning = &header.tuning;
-        let start = first_band(rate, tuning.start);
+        // The core can have only a quarter of the rate. The bands are then chosen for half of it.
+        let quarter = low_bands == BANDS / 4;
+        let start = first_band(rate, tuning.start, quarter);
         let stop = match tuning.stop {
             14 => 2 * start,
             15 => 3 * start,
-            number => last_band(rate, number),
+            number => last_band(rate, number, quarter),
         };
         let stop = stop.min(BANDS);
         let widest = match rate {
+            _ if quarter => 56,
             0..=32000 => 48,
             32001..=44100 => 35,
             _ => 32,
@@ -129,16 +139,23 @@ impl Bands {
         let all = if tuning.scale == 0 {
             even_bands(start, stop, tuning.alternate)
         } else {
-            let per_octave = [12.0, 10.0, 8.0][usize::from(tuning.scale) - 1];
+            let mut per_octave = [12.0, 10.0, 8.0][usize::from(tuning.scale) - 1];
+            if quarter && (start as f64) < per_octave {
+                per_octave = (start - start % 2) as f64;
+            }
             octave_bands(start, stop, per_octave, tuning.alternate)
         };
         if all.windows(2).any(|pair| pair[0] >= pair[1]) || tuning.crossover + 1 >= all.len() {
             return Err(WRONG);
         }
+        let too_wide = |pair: &[usize]| pair[1] - pair[0] + 2 > start;
+        if quarter && all.windows(2).any(too_wide) {
+            return Err(WRONG);
+        }
 
         let fine = all[tuning.crossover..].to_vec();
         let (from, to) = (fine[0], fine[fine.len() - 1]);
-        if from > LOW_BANDS {
+        if from > low_bands {
             return Err(WRONG);
         }
         // Two fine bands make a coarse one. If there is one left, it is the lowest.
@@ -159,8 +176,25 @@ impl Bands {
             noise.push(coarse[position]);
         }
         let patches = patches(&all, from, to, rate)?;
-        let limiter = limiter_bands(&coarse, &patches, header.limiter_bands);
-        Ok(Bands { fine, coarse, noise, limiter, patches, low_end: from, start: all[0] })
+        let starts: Vec<usize> = patches.iter().map(|patch| patch.to).collect();
+        let limiter = limiter_bands(&coarse, &starts, header.limiter_bands);
+        let mut harmonics = harmonics(&fine, &coarse, if quarter { 6 } else { 4 });
+        let starts = &harmonics[..harmonics.len() - 1];
+        let harmonic_limiter = limiter_bands(&coarse, starts, header.limiter_bands);
+        let repeats = repeats(&harmonics);
+        harmonics.truncate(4);
+        Ok(Bands {
+            fine,
+            coarse,
+            noise,
+            limiter,
+            patches,
+            harmonics,
+            repeats,
+            harmonic_limiter,
+            low_end: from,
+            start: all[0],
+        })
     }
 
     /// The bands of an envelope with fine or coarse resolution.
@@ -182,7 +216,8 @@ fn band_at(frequency: u32, rate: u32) -> usize {
     ((2 * frequency as usize * BANDS) + rate as usize / 2) / rate as usize
 }
 
-fn first_band(rate: u32, number: usize) -> usize {
+fn first_band(rate: u32, number: usize, quarter: bool) -> usize {
+    let rate = if quarter { rate / 2 } else { rate };
     // Only xHE-AAC has rates in between. For them it is as with the closest one of these.
     const RATES: [(u32, u32); 9] = [
         (18783, 16000),
@@ -207,13 +242,18 @@ fn first_band(rate: u32, number: usize) -> usize {
         88200 | 96000 => (5000, 6),
         _ => (5000, 7),
     };
-    let lowest = band_at(frequency, known);
+    let lowest = band_at(frequency, if quarter { 2 * known } else { known });
     lowest.saturating_add_signed(START_OFFSETS[row][number] as isize)
 }
 
-fn last_band(rate: u32, number: usize) -> usize {
-    let lowest =
-        band_at([6000, 8000, 10000][usize::from(rate >= 32000) + usize::from(rate >= 64000)], rate);
+fn last_band(rate: u32, number: usize, quarter: bool) -> usize {
+    let half = if quarter { rate / 2 } else { rate };
+    let frequency = match half {
+        0..=31999 => 6000,
+        32000..=63999 => 8000,
+        _ => 10000,
+    };
+    let lowest = band_at(frequency, rate);
     // It is higher only for very low rates, which have no high frequencies.
     let lowest = lowest.min(BANDS);
     let mut widths = widths(lowest, BANDS, 13);
@@ -317,7 +357,52 @@ fn patches(all: &[usize], from: usize, to: usize, rate: u32) -> Result<Vec<Patch
     Err(WRONG)
 }
 
-fn limiter_bands(coarse: &[usize], patches: &[Patch], number: u8) -> Vec<usize> {
+/// Where the harmonics start. The first ones are the second harmonics, which start where the high
+/// frequencies do. In the end, there is where the last ones end.
+fn harmonics(fine: &[usize], coarse: &[usize], count: usize) -> Vec<usize> {
+    let (start, end) = (coarse[0], coarse[coarse.len() - 1]);
+    let mut borders = Vec::new();
+    for number in 1..=count {
+        let limit = number * start;
+        if limit >= end {
+            borders.push(end);
+            break;
+        }
+        let highest = |list: &[usize]| list[list.partition_point(|&border| border <= limit) - 1];
+        let border = highest(coarse);
+        borders.push(if limit - border <= 3 { border } else { highest(fine) });
+    }
+    borders
+}
+
+/// How to fill the subbands above the fourth harmonics.
+fn repeats(borders: &[usize]) -> Vec<(usize, usize, usize)> {
+    let mut repeats = Vec::new();
+    let [_, _, first, last, ..] = *borders else { return repeats };
+    for range in borders[3..].windows(2) {
+        let mut target = range[0];
+        while target < range[1] {
+            // An odd subband only fits to another odd one.
+            let mut count = (last - first).min(range[1] - target);
+            let mut end = last;
+            if (target + count + last) % 2 == 1 {
+                if count == last - first {
+                    count -= 1;
+                } else {
+                    end -= 1;
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            repeats.push((end - count, target, count));
+            target += count;
+        }
+    }
+    repeats
+}
+
+fn limiter_bands(coarse: &[usize], patches: &[usize], number: u8) -> Vec<usize> {
     let end = coarse[coarse.len() - 1];
     let per_octave = match number {
         0 => return vec![coarse[0], end],
@@ -325,9 +410,9 @@ fn limiter_bands(coarse: &[usize], patches: &[Patch], number: u8) -> Vec<usize> 
         2 => 2.0,
         _ => 3.0,
     };
-    let is_patch = |border| border == end || patches.iter().any(|patch| patch.to == border);
+    let is_patch = |border| border == end || patches.contains(&border);
     let mut borders = coarse.to_vec();
-    borders.extend(patches.iter().skip(1).map(|patch| patch.to));
+    borders.extend(patches.iter().skip(1));
     borders.sort_unstable();
     // Bands that are too small are joined, but not over the border of a patch.
     let mut i = 1;
@@ -353,14 +438,15 @@ mod tests {
     #[test]
     fn end_of_the_bands() {
         // Values from the format
-        let row = |rate| (0..13).map(|number| last_band(rate, number)).collect::<Vec<_>>();
+        let row = |rate| (0..13).map(|number| last_band(rate, number, false)).collect::<Vec<_>>();
         assert_eq!(row(48000), [21, 23, 25, 27, 29, 32, 35, 38, 41, 45, 49, 54, 59]);
         assert_eq!(row(44100), [23, 25, 27, 29, 31, 34, 37, 40, 43, 47, 51, 55, 59]);
         assert_eq!(row(32000), [32, 34, 36, 38, 40, 42, 44, 46, 49, 52, 55, 58, 61]);
         assert_eq!(row(22050), [35, 36, 38, 40, 42, 44, 46, 48, 50, 52, 55, 58, 61]);
         assert_eq!(row(16000), [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 60, 62]);
         assert_eq!(
-            [first_band(48000, 0), first_band(44100, 15), first_band(16000, 8)],
+            [(48000, 0), (44100, 15), (16000, 8)]
+                .map(|(rate, number)| first_band(rate, number, false)),
             [7, 32, 24]
         );
     }
@@ -369,10 +455,10 @@ mod tests {
     fn start_at_unusual_rates() {
         for (rate, closest) in [(29400, 32000), (38400, 40000), (51200, 48000), (17000, 16000)] {
             for number in 0..16 {
-                assert_eq!(first_band(rate, number), first_band(closest, number));
+                assert_eq!(first_band(rate, number, false), first_band(closest, number, false));
             }
         }
-        assert_eq!(first_band(38400, 0), 12);
+        assert_eq!(first_band(38400, 0, false), 12);
     }
 
     #[test]
@@ -397,7 +483,7 @@ mod tests {
                     smooth: false,
                     flat: false,
                 };
-                let Ok(bands) = Bands::new(&header, rate) else { continue };
+                let Ok(bands) = Bands::new(&header, rate, 32) else { continue };
                 good += 1;
                 for list in [&bands.fine, &bands.coarse, &bands.noise, &bands.limiter] {
                     assert_eq!((list[0], list[list.len() - 1]), (bands.low_end, bands.end()));
@@ -411,6 +497,20 @@ mod tests {
                     next += patch.count;
                 }
                 assert!(next + 3 > bands.end());
+                for low_bands in [32, 16] {
+                    let Ok(bands) = Bands::new(&header, rate, low_bands) else { continue };
+                    let harmonics = &bands.harmonics;
+                    assert!(harmonics.windows(2).all(|pair| pair[0] <= pair[1]));
+                    assert_eq!(harmonics[0], bands.low_end);
+                    assert!(bands.low_end <= low_bands);
+                    let mut next = harmonics[harmonics.len() - 1];
+                    for &(from, to, count) in &bands.repeats {
+                        assert_eq!(to, next);
+                        assert!(from + count <= harmonics[harmonics.len() - 1]);
+                        next += count;
+                    }
+                    assert!(next <= bands.end());
+                }
             }
         }
         assert!(good > 100_000);

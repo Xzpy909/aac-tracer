@@ -213,8 +213,10 @@ impl Filter {
 
     /// Filters all samples after the first ones, which are the results from before.
     pub fn run(&self, samples: &mut [f32]) {
+        // Filters in damaged files can make the sound louder and louder.
+        const LOUDEST: f32 = 1e9;
         for i in ORDER..samples.len() {
-            samples[i] -= self.sum(&samples[..i]);
+            samples[i] = (samples[i] - self.sum(&samples[..i])).clamp(-LOUDEST, LOUDEST);
         }
     }
 

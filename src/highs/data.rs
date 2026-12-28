@@ -2,8 +2,9 @@
 
 use super::bands::{Bands, Header, NOISE_BANDS};
 use super::grid::Grid;
+use super::predicted::Patterns;
 use crate::bits::BitReader;
-use crate::error::{DecodeError, Result};
+use crate::error::Result;
 use crate::subbands::BANDS;
 use crate::tables::trees::{self, Tree};
 
@@ -13,11 +14,15 @@ pub(crate) struct Previous {
     /// The last levels, for the fine bands.
     levels: [i32; BANDS],
     noise: [i32; NOISE_BANDS],
+    /// How far it went on in the next block, in time steps.
+    late: usize,
+    /// The last pattern for predicted levels.
+    pattern: usize,
 }
 
 impl Previous {
     pub fn new() -> Self {
-        Previous { levels: [0; BANDS], noise: [0; NOISE_BANDS] }
+        Previous { levels: [0; BANDS], noise: [0; NOISE_BANDS], late: 0, pattern: 0 }
     }
 }
 
@@ -32,6 +37,20 @@ pub(crate) struct Side {
     pub whitening: Vec<u8>,
     /// Which fine bands get a tone.
     pub tones: Vec<bool>,
+    /// How much each envelope follows the low frequencies in time, from 0 to 3.
+    pub shapes: Vec<u8>,
+    /// If the high frequencies are harmonics of the low ones, this is the pitch. It is 0 if the
+    /// sound has none.
+    pub pitch: Option<usize>,
+    /// If it is there, it replaces `energies`.
+    pub predicted: Option<Predicted>,
+}
+
+/// Levels that are predicted from those of the low frequencies.
+pub(crate) struct Predicted {
+    pub patterns: Patterns,
+    /// The time step where new tones start.
+    pub tone_start: Option<usize>,
 }
 
 /// The numbers of a channel in the form they have in the stream.
@@ -39,6 +58,7 @@ struct Numbers {
     /// Whether the steps are 3 dB, not 1.5 dB.
     coarse: bool,
     levels: Vec<Vec<i32>>,
+    shapes: Vec<u8>,
     noise: Vec<Vec<i32>>,
 }
 
@@ -60,6 +80,8 @@ pub(crate) struct UsacForm {
     pub stretched: bool,
     /// There is a flag for each envelope that says if it is shaped in time.
     pub shaped: bool,
+    /// How the levels of a single channel are predicted. With 0 the stream has them.
+    pub predicted: usize,
 }
 
 /// Reads the data of a single channel, or of a pair if `previous` has two.
@@ -75,19 +97,25 @@ pub(crate) fn read_sides(
         bits.skip(4 * previous.len())?;
     }
     let shared = pair && bits.flag()?;
+    let prediction = usac.map_or(0, |usac| if pair { 0 } else { usac.predicted });
+    let mut pitches = vec![None; previous.len()];
     if usac.is_some_and(|usac| usac.stretched) {
-        for _ in 0..if pair && !shared { 2 } else { 1 } {
-            if !bits.flag()? {
-                return Err(DecodeError::Unsupported("harmonic high frequencies"));
-            }
+        pitches[0] = read_pitch(bits)?;
+        if pair {
+            pitches[1] = if shared { pitches[0] } else { read_pitch(bits)? };
         }
     }
-    let mut grids = vec![Grid::read(bits, usac.is_some())?];
+    let mut grids = vec![if prediction > 0 {
+        Grid::read_predicted(bits, previous[0].late)?
+    } else {
+        Grid::read(bits, usac.is_some())?
+    }];
     if shared {
         grids.push(grids[0].clone());
     } else if pair {
         grids.push(Grid::read(bits, usac.is_some())?);
     }
+    previous.iter_mut().zip(&grids).for_each(|(previous, grid)| previous.late = grid.late());
     let mut directions = Vec::new();
     for grid in &grids {
         // Without the packets before, the first ones cannot be relative to them.
@@ -95,7 +123,7 @@ pub(crate) fn read_sides(
         let mut read = |count| {
             (0..count).map(|i| Ok((i > 0 || from_time) && bits.flag()?)).collect::<Result<Vec<_>>>()
         };
-        let levels = read(grid.envelopes())?;
+        let levels = read(if prediction > 0 { 0 } else { grid.envelopes() })?;
         directions.push(Directions { levels, noise: read(grid.noise_borders.len() - 1)? });
     }
     let mut whitening: Vec<Vec<u8>> = Vec::new();
@@ -108,11 +136,13 @@ pub(crate) fn read_sides(
         }
     }
 
+    let mut patterns = None;
     let mut numbers: Vec<Numbers> = grids
         .iter()
         .map(|grid| Numbers {
             coarse: header.coarse && !grid.plain,
             levels: Vec::new(),
+            shapes: vec![0; grid.envelopes()],
             noise: Vec::new(),
         })
         .collect();
@@ -128,38 +158,61 @@ pub(crate) fn read_sides(
         if noise {
             numbers[i].noise =
                 read_noise(bits, bands.noise.len() - 1, balance, directions, &mut previous.noise)?;
+        } else if let (Some(usac), 1..) = (usac, prediction) {
+            let last = &mut previous.pattern;
+            patterns = Some(Patterns::read(bits, prediction, usac.independent, last)?);
         } else {
             let form = LevelForm {
                 coarse: numbers[i].coarse,
                 balance,
                 shaped: usac.is_some_and(|usac| usac.shaped),
             };
-            numbers[i].levels =
+            (numbers[i].levels, numbers[i].shapes) =
                 read_levels(bits, &grids[i], bands, form, directions, &mut previous.levels)?;
         }
     }
 
-    let mut tones = Vec::new();
+    let (mut tones, mut tone_start) = (Vec::new(), Some(0));
     for _ in 0..grids.len() {
         let count = bands.fine.len() - 1;
         tones.push(if bits.flag()? {
-            (0..count).map(|_| bits.flag()).collect::<Result<Vec<_>>>()?
+            let tones = (0..count).map(|_| bits.flag()).collect::<Result<Vec<_>>>()?;
+            if prediction > 0 {
+                const NEVER: usize = 31;
+                tone_start = if bits.flag()? { Some(bits.size(5)?) } else { None };
+                tone_start = tone_start.filter(|&step| step != NEVER);
+            }
+            tones
         } else {
             vec![false; count]
         });
     }
 
     let values = if shared { split_pair(&numbers) } else { numbers.iter().map(alone).collect() };
-    let parts = grids.into_iter().zip(whitening).zip(tones).zip(values);
+    let shapes = numbers.into_iter().map(|numbers| numbers.shapes);
+    let mut predicted = patterns.map(|patterns| Predicted { patterns, tone_start });
+    let parts = grids.into_iter().zip(whitening).zip(tones).zip(values).zip(shapes).zip(pitches);
     Ok(parts
-        .map(|(((grid, whitening), tones), (energies, noise))| Side {
+        .map(|(((((grid, whitening), tones), (energies, noise)), shapes), pitch)| Side {
             grid,
             energies,
             noise,
             whitening,
             tones,
+            shapes,
+            pitch,
+            predicted: predicted.take(),
         })
         .collect())
+}
+
+/// Reads whether the high frequencies are harmonics of the low ones, with the pitch.
+fn read_pitch(bits: &mut BitReader) -> Result<Option<usize>> {
+    if bits.flag()? {
+        return Ok(None);
+    }
+    bits.skip(1)?; // for another method, which is slower
+    Ok(Some(if bits.flag()? { bits.size(7)? } else { 0 }))
 }
 
 /// How the levels of a channel are stored.
@@ -178,7 +231,7 @@ fn read_levels(
     form: LevelForm,
     directions: &Directions,
     previous: &mut [i32; BANDS],
-) -> Result<Vec<Vec<i32>>> {
+) -> Result<(Vec<Vec<i32>>, Vec<u8>)> {
     let LevelForm { coarse, balance, shaped } = form;
     let (in_time, in_frequency): (&Tree, &Tree) = match (balance, coarse) {
         (false, false) => (trees::LEVEL_TIME, trees::LEVEL_FREQUENCY),
@@ -189,6 +242,7 @@ fn read_levels(
     let first_bits = 7 - u32::from(coarse) - u32::from(balance);
     let step = 1 + i32::from(balance);
     let mut envelopes = Vec::with_capacity(grid.envelopes());
+    let mut shapes = Vec::with_capacity(grid.envelopes());
     for (&fine, &from_time) in grid.fine.iter().zip(&directions.levels) {
         let borders = bands.levels(fine);
         let mut levels: Vec<i32> = Vec::with_capacity(borders.len() - 1);
@@ -211,12 +265,10 @@ fn read_levels(
                 position += 1;
             }
         }
-        if shaped && bits.flag()? {
-            return Err(DecodeError::Unsupported("high frequencies that are shaped in time"));
-        }
+        shapes.push(if shaped && bits.flag()? { bits.bits(2)? as u8 } else { 0 });
         envelopes.push(levels);
     }
-    Ok(envelopes)
+    Ok((envelopes, shapes))
 }
 
 fn read_noise(

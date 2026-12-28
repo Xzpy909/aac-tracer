@@ -19,7 +19,7 @@ use crate::config::rate_index;
 use crate::error::{DecodeError, Result};
 use crate::filterbank::Filterbank;
 use crate::frame::Frame;
-use crate::highs::sound::{Space, COLUMNS};
+use crate::highs::sound::Space;
 use crate::highs::Highs;
 use crate::subbands::{Subbands, BANDS};
 use crate::tables::bands::{bands, Bands};
@@ -64,7 +64,7 @@ impl Usac {
         let mut usac = Usac {
             bands: bands(rate_index(config.core_rate)),
             elements: Vec::new(),
-            highs: config.doubled.then(|| (Subbands::new(), Space::new())),
+            highs: config.form().map(|form| (Subbands::new(), Space::new(form))),
             speech: SpeechTools::new(),
             ready: false,
             config,
@@ -75,7 +75,7 @@ impl Usac {
 
     /// Forgets everything about earlier packets.
     fn restart(&mut self) {
-        let with_highs = self.highs.is_some();
+        let form = self.config.form();
         let new = |part: &Part| {
             let Part::Channels { kind, surround, .. } = part else { return None };
             let channels = match surround {
@@ -85,8 +85,8 @@ impl Usac {
             Some(State {
                 channels: (0..channels).map(channel::State::new).collect(),
                 stereo: stereo::State::new(),
-                highs: with_highs.then(|| Highs::new(channels, self.config.core_rate, BANDS)),
-                surround: surround.map(Surround::new),
+                highs: form.map(|form| Highs::new(channels, self.config.core_rate, BANDS, form)),
+                surround: form.zip(*surround).map(|(form, settings)| Surround::new(settings, form)),
             })
         };
         self.elements = self.config.parts.iter().filter_map(new).collect();
@@ -207,8 +207,7 @@ impl Usac {
         }
         channels.sort_by_key(|channel| channel.0);
         let (speakers, channels) = channels.into_iter().unzip();
-        let ratio = if self.highs.is_some() { 2 } else { 1 };
-        Ok(Frame::new(self.config.core_rate * ratio, speakers, channels))
+        Ok(Frame::new(self.config.core_rate * self.config.ratio as u32, speakers, channels))
     }
 }
 
@@ -243,7 +242,7 @@ fn read_highs(
     }
 }
 
-/// Doubles the rate of the samples and adds the high frequencies. The result is from -1 to 1.
+/// Raises the rate of the samples and adds the high frequencies. The result is from -1 to 1.
 fn add_highs(
     filters: &Subbands,
     space: &mut Space,
@@ -252,7 +251,8 @@ fn add_highs(
     samples: &[f32],
 ) -> Vec<f32> {
     highs.split(side, filters, samples, space);
-    let mut sound = vec![0.0; COLUMNS * BANDS];
+    let columns = highs.columns();
+    let mut sound = vec![0.0; columns * BANDS];
     for (column, samples) in space.columns.iter().zip(sound.chunks_exact_mut(BANDS)) {
         highs.join(side, filters, column, samples);
     }

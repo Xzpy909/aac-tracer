@@ -26,6 +26,11 @@ const USAC_SPEECH: &[u8] = include_bytes!("data/usac-speech.m4a");
 const USAC_SIDES: &[u8] = include_bytes!("data/usac-sides.m4a");
 const USAC_SIDES_SHAPE: &[u8] = include_bytes!("data/usac-sides-shape.m4a");
 const USAC_SIDES_REST: &[u8] = include_bytes!("data/usac-sides-rest.m4a");
+/// The new kinds of high frequencies in xHE-AAC: harmonics, levels that are predicted from the low
+/// frequencies, and four times the sample rate of the core.
+const USAC_HARMONIC: &[u8] = include_bytes!("data/usac-harmonic.m4a");
+const USAC_PREDICTED: &[u8] = include_bytes!("data/usac-predicted.m4a");
+const USAC_FOUR_TIMES: &[u8] = include_bytes!("data/usac-four-times.m4a");
 const SURROUND: &[u8] = include_bytes!("data/surround.m4a");
 
 fn decode_adts(file: &[u8]) -> Vec<Result<Vec<Frame>, DecodeError>> {
@@ -172,6 +177,18 @@ fn usac_with_stereo_from_one_channel() {
     assert_eq!((frame.sample_rate(), frame.channels()[1].len()), (44100, 2048));
 }
 
+/// These files were made with this decoder. The difference to FDK AAC was at most 0.2 percent of the
+/// sound, from the fourth packet on.
+#[test]
+fn usac_with_new_high_frequencies() {
+    check(USAC_HARMONIC, include_bytes!("data/usac-harmonic.s16"));
+    check(USAC_PREDICTED, include_bytes!("data/usac-predicted.s16"));
+    // This one has stereo from one channel too.
+    check(USAC_FOUR_TIMES, include_bytes!("data/usac-four-times.s16"));
+    let frame = &decode_mp4(USAC_FOUR_TIMES)[0];
+    assert_eq!((frame.sample_rate(), frame.channels()[1].len()), (44100, 4096));
+}
+
 #[test]
 fn usac_goes_on_at_an_independent_packet() {
     let (config, packets) = mp4::read(USAC_CHANGE).unwrap();
@@ -264,6 +281,9 @@ fn random_packets_do_not_panic() {
         USAC_SIDES,
         USAC_SIDES_SHAPE,
         USAC_SIDES_REST,
+        USAC_HARMONIC,
+        USAC_PREDICTED,
+        USAC_FOUR_TIMES,
     ];
     let files = files.map(|file| mp4::read(file).unwrap());
     for i in 0..files.len() * rounds() {

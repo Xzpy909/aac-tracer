@@ -97,6 +97,30 @@ impl Grid {
         Ok(Grid { borders, fine, noise_borders, attack, plain: false })
     }
 
+    /// Reads the grid for predicted levels. They have a value for each time step, so this is only for
+    /// the noise. `start` is where the block before ended.
+    pub fn read_predicted(bits: &mut BitReader, start: usize) -> Result<Self> {
+        let middle = bits.size(4)?;
+        let late = if bits.flag()? { bits.size(2)? + 1 } else { 0 };
+        if late > 3 {
+            return Err(WRONG);
+        }
+        let mut borders = vec![start, STEPS + late];
+        if middle > 0 {
+            if middle <= start {
+                return Err(WRONG);
+            }
+            borders.insert(1, middle);
+        }
+        let fine = vec![false; borders.len() - 1];
+        Ok(Grid { noise_borders: borders.clone(), borders, fine, attack: None, plain: false })
+    }
+
+    /// How far the block goes on in the next one, in time steps.
+    pub fn late(&self) -> usize {
+        self.borders[self.borders.len() - 1] - STEPS
+    }
+
     pub fn envelopes(&self) -> usize {
         self.fine.len()
     }

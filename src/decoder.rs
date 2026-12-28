@@ -9,7 +9,7 @@ use crate::coupling::{Coupling, Stage};
 use crate::error::{DecodeError, Result};
 use crate::filterbank::{Filterbank, Overlap, BLOCK};
 use crate::frame::Frame;
-use crate::highs::sound::{Space, COLUMNS};
+use crate::highs::sound::{Form, Space, COLUMNS};
 use crate::highs::Highs;
 use crate::parametric::Parametric;
 use crate::prediction::{add_bands, Prediction, Predictor, Profile};
@@ -373,7 +373,7 @@ impl Extended {
             core_rate,
             bands,
             filters: Subbands::new(),
-            space: Space::new(),
+            space: Space::new(Form::DOUBLE),
             highs: BTreeMap::new(),
             stereo: stereo.then(|| (Parametric::new(), JoinHistory::new(bands))),
         }
@@ -385,7 +385,7 @@ impl Extended {
 
     /// The state of an element with at least so many channels.
     fn element(&mut self, position: usize, channels: usize) -> &mut Highs {
-        let new = || Highs::new(channels, self.core_rate, self.bands);
+        let new = || Highs::new(channels, self.core_rate, self.bands, Form::DOUBLE);
         let highs = self.highs.entry(position).or_insert_with(new);
         if highs.channels() < channels {
             *highs = new();

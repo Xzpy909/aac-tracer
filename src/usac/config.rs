@@ -6,13 +6,15 @@ use crate::channels::{Element, ElementKind, Layout, Speaker};
 use crate::config::SAMPLE_RATES;
 use crate::error::{DecodeError, Result};
 use crate::highs::bands::Header;
+use crate::highs::sound::Form;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UsacConfig {
     /// The rate below the high frequencies.
     pub core_rate: u32,
-    /// Whether there are high frequencies, so that the output has twice the rate.
-    pub doubled: bool,
+    /// How many times higher the rate of the output is. It is 1 if there are no high frequencies,
+    /// and otherwise 2 or 4.
+    pub ratio: usize,
     pub layout: Layout,
     /// The parts of every packet, in their order.
     pub parts: Vec<Part>,
@@ -82,14 +84,14 @@ impl UsacConfig {
                     .ok_or(DecodeError::Invalid("the sample rate is not known"))?
             }
         };
-        let doubled = match bits.bits(3)? {
-            1 => false,
-            3 => true,
+        let ratio = match bits.bits(3)? {
+            1 => 1,
+            3 => 2,
+            4 => 4,
             0 | 2 => return Err(DecodeError::Unsupported("xHE-AAC blocks with 768 samples")),
-            4 => return Err(DecodeError::Unsupported("xHE-AAC with a quarter of the sample rate")),
             _ => return Err(DecodeError::Invalid("the block size is not known")),
         };
-        let core_rate = if doubled { rate / 2 } else { rate };
+        let core_rate = rate / ratio as u32;
         if core_rate == 0 {
             return Err(DecodeError::Invalid("the sample rate is 0"));
         }
@@ -98,7 +100,7 @@ impl UsacConfig {
         let count = read_long(bits, [4, 8, 16])? + 1;
         let mut parts = Vec::new();
         for _ in 0..count {
-            parts.push(read_part(bits, doubled)?);
+            parts.push(read_part(bits, ratio > 1)?);
         }
         let kinds: Vec<ElementKind> = parts
             .iter()
@@ -109,7 +111,20 @@ impl UsacConfig {
             .collect();
         // What can follow here, such as the loudness, is not needed.
         let layout = place(&kinds, &speakers)?;
-        Ok(UsacConfig { core_rate, doubled, layout, parts })
+        Ok(UsacConfig { core_rate, ratio, layout, parts })
+    }
+}
+
+impl UsacConfig {
+    /// How the high frequencies are made, if there are any. It is the same for all channels, because
+    /// they must have the same delay.
+    pub fn form(&self) -> Option<Form> {
+        let stretched = |part: &Part| match part {
+            Part::Channels { highs: Some(tools), .. } => tools.stretched,
+            _ => false,
+        };
+        let stretched = self.parts.iter().any(stretched);
+        (self.ratio > 1).then_some(Form { per_step: self.ratio, stretched })
     }
 }
 
@@ -170,7 +185,7 @@ fn place(kinds: &[ElementKind], speakers: &[Speaker]) -> Result<Layout> {
     Ok(Layout { elements })
 }
 
-fn read_part(bits: &mut BitReader, doubled: bool) -> Result<Part> {
+fn read_part(bits: &mut BitReader, with_highs: bool) -> Result<Part> {
     let kind = match bits.bits(2)? {
         0 => ElementKind::Single,
         1 => ElementKind::Pair,
@@ -196,7 +211,7 @@ fn read_part(bits: &mut BitReader, doubled: bool) -> Result<Part> {
     }
     let noise = bits.flag()?;
     let (mut highs, mut surround) = (None, None);
-    if doubled {
+    if with_highs {
         let (stretched, shaped, predicted) = (bits.flag()?, bits.flag()?, bits.flag()?);
         highs = Some(Tools { stretched, shaped, predicted, header: Header::read_short(bits)? });
         if kind == ElementKind::Pair {
@@ -237,7 +252,7 @@ mod tests {
         // byte of settings and usually 5 bytes, and a pair with noise.
         let part = "11 0011 0001 1 00000100 0 10101010 01 0 1";
         let found = settings(&format!("00011 001 00010 0001 {part} 0")).unwrap();
-        assert_eq!((found.core_rate, found.doubled), (48000, false));
+        assert_eq!((found.core_rate, found.ratio), (48000, 1));
         assert_eq!(found.layout, Layout::from_number(2).unwrap());
         let parts = [
             Part::Extension { earlier: true, usual_size: 5, divided: false },
@@ -254,7 +269,7 @@ mod tests {
         let text =
             format!("{rate} 00000 00011 00010 00100 00101 0001 00 0 0 {highs} 01 0 0 {highs} 00 0");
         let found = settings(&text).unwrap();
-        assert_eq!((found.core_rate, found.doubled), (36000, true));
+        assert_eq!((found.core_rate, found.ratio), (36000, 2));
         let speakers: Vec<_> = found.layout.elements.iter().map(|e| e.speakers).collect();
         let back = [Speaker::BackLeft, Speaker::BackRight];
         assert_eq!(speakers, [[Speaker::FrontCenter; 2], back]);
