@@ -33,6 +33,12 @@ const USAC_PREDICTED: &[u8] = include_bytes!("data/usac-predicted.m4a");
 const USAC_FOUR_TIMES: &[u8] = include_bytes!("data/usac-four-times.m4a");
 const USAC_SMALL: &[u8] = include_bytes!("data/usac-small.m4a");
 const USAC_SMALL_HIGH: &[u8] = include_bytes!("data/usac-small-high.m4a");
+/// AAC LD and AAC ELD. The predictions of the first one and the high frequencies are random. The last
+/// one has the same sample rate as its core.
+const LOW_DELAY: &[u8] = include_bytes!("data/low-delay.m4a");
+const ENHANCED: &[u8] = include_bytes!("data/enhanced.m4a");
+const ENHANCED_HIGH: &[u8] = include_bytes!("data/enhanced-high.m4a");
+const ENHANCED_HIGH_SAME: &[u8] = include_bytes!("data/enhanced-high-same.m4a");
 const SURROUND: &[u8] = include_bytes!("data/surround.m4a");
 
 fn decode_adts(file: &[u8]) -> Vec<Result<Vec<Frame>, DecodeError>> {
@@ -127,6 +133,22 @@ fn stereo_from_one_channel() {
     let frame = &decode_adts(PARAMETRIC).remove(0).unwrap()[0];
     assert_eq!(frame.speakers(), [Speaker::FrontLeft, Speaker::FrontRight]);
     assert_eq!((frame.sample_rate(), frame.channels()[1].len()), (48000, 2048));
+}
+
+#[test]
+fn low_delay() {
+    let format = |file| {
+        let frame = &decode_mp4(file)[0];
+        (frame.sample_rate(), frame.channels().len(), frame.len())
+    };
+    check(LOW_DELAY, include_bytes!("data/low-delay.s16"));
+    assert_eq!(format(LOW_DELAY), (32000, 2, 512));
+    check(ENHANCED, include_bytes!("data/enhanced.s16"));
+    assert_eq!(format(ENHANCED), (44100, 2, 480));
+    check(ENHANCED_HIGH, include_bytes!("data/enhanced-high.s16"));
+    assert_eq!(format(ENHANCED_HIGH), (32000, 2, 1024));
+    check(ENHANCED_HIGH_SAME, include_bytes!("data/enhanced-high-same.s16"));
+    assert_eq!(format(ENHANCED_HIGH_SAME), (32000, 1, 480));
 }
 
 #[test]
@@ -299,6 +321,10 @@ fn random_packets_do_not_panic() {
         USAC_FOUR_TIMES,
         USAC_SMALL,
         USAC_SMALL_HIGH,
+        LOW_DELAY,
+        ENHANCED,
+        ENHANCED_HIGH,
+        ENHANCED_HIGH_SAME,
     ];
     let files = files.map(|file| mp4::read(file).unwrap());
     for i in 0..files.len() * rounds() {

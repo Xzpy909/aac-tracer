@@ -22,6 +22,8 @@ pub(super) const BACK: usize = 2;
 pub(crate) struct Form {
     /// Subbands of the core. The output has 64 of them, so its rate is higher.
     pub low_bands: usize,
+    /// Time steps in a block.
+    pub steps: usize,
     /// How many samples of each subband there are in a time step.
     pub per_step: usize,
     /// Whether the high frequencies can be harmonics of the low ones. The low frequencies are then
@@ -31,16 +33,31 @@ pub(crate) struct Form {
 
 impl Form {
     /// The usual one: the output has twice the rate.
-    pub const DOUBLE: Self = Form { low_bands: LOW_BANDS, per_step: 2, stretched: false };
+    pub const DOUBLE: Self =
+        Form { low_bands: LOW_BANDS, steps: STEPS, per_step: 2, stretched: false };
+
+    /// The one of AAC ELD, for a core with so many samples in a block.
+    pub fn for_low_delay(block: usize) -> Self {
+        Form { low_bands: LOW_BANDS, steps: block / LOW_BANDS, per_step: 1, stretched: false }
+    }
+
+    /// Whether it is one of AAC ELD.
+    pub fn low_delay(self) -> bool {
+        self.per_step == 1
+    }
 
     /// Samples of each subband in a block.
     pub fn columns(self) -> usize {
-        self.per_step * STEPS
+        self.per_step * self.steps
     }
 
     /// How far a block can go on in the next one, in samples of a subband.
     pub fn extra(self) -> usize {
-        self.per_step * EXTRA / 2
+        if self.low_delay() {
+            0
+        } else {
+            self.per_step * EXTRA / 2
+        }
     }
 
     /// How late the low frequencies are, in samples of a subband.

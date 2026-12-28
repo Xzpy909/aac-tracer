@@ -131,7 +131,7 @@ impl UsacConfig {
         };
         let stretched = self.parts.iter().any(stretched);
         let per_step = if self.core_bands == 16 { 4 } else { 2 };
-        let form = Form { low_bands: self.core_bands, per_step, stretched };
+        let form = Form { low_bands: self.core_bands, per_step, stretched, ..Form::DOUBLE };
         (self.core_bands < BANDS).then_some(form)
     }
 }

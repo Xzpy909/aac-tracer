@@ -5,7 +5,7 @@ use crate::channel::{Arrangement, Channel, Content};
 use crate::error::{DecodeError, Result};
 use crate::filterbank::BLOCK;
 
-/// The kinds of AAC, which differ in how they predict.
+/// The kinds of AAC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Profile {
     /// Predicts each coefficient from the last two blocks. This has the number of bands that can
@@ -15,9 +15,22 @@ pub(crate) enum Profile {
     LowComplexity,
     /// Predicts the sound from a time before, with "long term prediction".
     LongTerm,
+    /// AAC LD, which has shorter blocks. It can also predict the sound.
+    LowDelay,
+    /// AAC ELD, which has another filterbank.
+    EnhancedLowDelay,
 }
 
 impl Profile {
+    /// How many blocks to keep for predictions.
+    pub fn history(self) -> usize {
+        match self {
+            Profile::LongTerm => 2,
+            Profile::LowDelay => 3,
+            _ => 0,
+        }
+    }
+
     /// AAC Main for the number of a sample rate.
     pub fn main(rate_index: usize) -> Self {
         const BANDS: [usize; 12] = [33, 33, 38, 40, 40, 40, 41, 41, 37, 37, 37, 34];
@@ -36,8 +49,8 @@ pub(crate) enum Prediction {
         used: u64,
     },
     Sound {
-        /// How many samples to go back.
-        lag: usize,
+        /// How many samples to go back, if it is not the same as the last time.
+        lag: Option<usize>,
         factor: f32,
         /// A bit for each band that uses the prediction.
         used: u64,
@@ -66,7 +79,7 @@ impl Prediction {
                 let used = read_used(bits, count.min(bands))?;
                 Ok(Prediction::Coefficients { restart, used })
             }
-            Profile::LongTerm => {
+            Profile::LongTerm | Profile::LowDelay => {
                 const FACTORS: [f32; 8] = [
                     0.570829, 0.696616, 0.813004, 0.911304, 0.984900, 1.067894, 1.194601, 1.369533,
                 ];
@@ -74,14 +87,15 @@ impl Prediction {
                 if !bits.flag()? {
                     return Ok(Prediction::Missing);
                 }
-                let lag = bits.size(11)?;
+                let lag = match profile {
+                    Profile::LongTerm => Some(bits.size(11)?),
+                    _ => bits.flag()?.then(|| bits.size(10)).transpose()?,
+                };
                 let factor = FACTORS[bits.size(3)?];
                 let used = read_used(bits, count.min(BANDS))?;
                 Ok(Prediction::Sound { lag, factor, used })
             }
-            Profile::LowComplexity => {
-                Err(DecodeError::Invalid("AAC-LC has no prediction from earlier blocks"))
-            }
+            _ => Err(DecodeError::Invalid("AAC-LC has no prediction from earlier blocks")),
         }
     }
 }

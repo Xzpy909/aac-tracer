@@ -37,7 +37,7 @@ impl State {
             // The format gives these numbers, so all decoders make the same noise.
             noise: [0x3039, 0x10932][side],
             sequence: Sequence::Long,
-            overlap: Overlap::new(block, false),
+            overlap: Overlap::new(block, 0),
             speech: None,
             speaks: false,
         }

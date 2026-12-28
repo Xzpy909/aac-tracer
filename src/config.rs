@@ -1,8 +1,10 @@
 //! What has to be known about a stream before its first packet can be decoded.
 
 use crate::bits::BitReader;
-use crate::channels::Layout;
+use crate::channels::{ElementKind, Layout};
 use crate::error::{DecodeError, Result};
+use crate::filterbank::BLOCK;
+use crate::highs::bands::Header;
 use crate::prediction::Profile;
 use crate::usac::UsacConfig;
 
@@ -17,6 +19,8 @@ pub(crate) const SAMPLE_RATES: [u32; 13] =
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioConfig {
     pub(crate) profile: Profile,
+    /// Samples per channel in a packet, without what high frequencies add.
+    pub(crate) block: usize,
     pub(crate) sample_rate: u32,
     /// The number of the bands to use, which depend on the sample rate.
     pub(crate) rate_index: usize,
@@ -28,7 +32,7 @@ pub struct AudioConfig {
 }
 
 /// What the settings say about the high frequencies of HE-AAC.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HighsConfig {
     /// Nothing. The packets may have them anyway.
     Unknown,
@@ -39,13 +43,23 @@ pub(crate) enum HighsConfig {
         /// Whether there is parametric stereo. If not, the packets may have it anyway.
         stereo: bool,
     },
+    /// The ones of AAC ELD.
+    LowDelay {
+        doubled: bool,
+        /// Whether there is a checksum in front of the data.
+        checksum: bool,
+        /// For each element that is not only for low frequencies.
+        headers: Vec<Header>,
+    },
 }
 
 const MAIN: u32 = 1;
 const LC: u32 = 2;
 const LTP: u32 = 4;
 const SBR: u32 = 5;
+const LOW_DELAY: u32 = 23;
 const PARAMETRIC_STEREO: u32 = 29;
+const ENHANCED_LOW_DELAY: u32 = 39;
 const USAC: u32 = 42;
 
 impl AudioConfig {
@@ -71,6 +85,7 @@ impl AudioConfig {
             let usac = UsacConfig::read(&mut bits)?;
             return Ok(AudioConfig {
                 profile: Profile::LowComplexity,
+                block: usac.block,
                 sample_rate: usac.core_rate,
                 rate_index: self::rate_index(usac.core_rate),
                 layout: Some(usac.layout.clone()),
@@ -79,14 +94,25 @@ impl AudioConfig {
             });
         }
         let unsupported = match object_type {
-            MAIN | LC | LTP => None,
+            MAIN | LC | LTP | LOW_DELAY | ENHANCED_LOW_DELAY => None,
             3 => Some("AAC SSR"),
-            23 => Some("AAC LD"),
-            39 => Some("AAC ELD"),
             _ => Some("this type of MPEG-4 audio"),
         };
         if let Some(what) = unsupported {
             return Err(DecodeError::Unsupported(what));
+        }
+        let profile = profile(object_type, rate_index);
+        if matches!(profile, Profile::LowDelay | Profile::EnhancedLowDelay) {
+            let (block, layout, highs) = read_low_delay(&mut bits, profile, channel_configuration)?;
+            return Ok(AudioConfig {
+                profile,
+                block,
+                sample_rate,
+                rate_index,
+                layout: Some(layout),
+                highs,
+                usac: None,
+            });
         }
         if bits.flag()? {
             return Err(DecodeError::Unsupported("blocks with 960 samples"));
@@ -103,8 +129,15 @@ impl AudioConfig {
             // Old decoders do not look at what follows, so nothing here is an error.
             highs = read_extension(&mut bits, sample_rate).unwrap_or(HighsConfig::Unknown);
         }
-        let profile = profile(object_type, rate_index);
-        Ok(AudioConfig { profile, sample_rate, rate_index, layout, highs, usac: None })
+        Ok(AudioConfig {
+            profile,
+            block: BLOCK,
+            sample_rate,
+            rate_index,
+            layout,
+            highs,
+            usac: None,
+        })
     }
 
     /// The settings in the header of an ADTS packet.
@@ -120,6 +153,7 @@ impl AudioConfig {
         let rate_index = rate_index(sample_rate);
         Ok(AudioConfig {
             profile: profile(u32::from(object_type), rate_index),
+            block: BLOCK,
             sample_rate,
             rate_index,
             layout,
@@ -133,8 +167,66 @@ fn profile(object_type: u32, rate_index: usize) -> Profile {
     match object_type {
         MAIN => Profile::main(rate_index),
         LTP => Profile::LongTerm,
+        LOW_DELAY => Profile::LowDelay,
+        ENHANCED_LOW_DELAY => Profile::EnhancedLowDelay,
         _ => Profile::LowComplexity,
     }
+}
+
+/// Reads the settings of AAC LD or AAC ELD: the size of the blocks, the layout and the
+/// high frequencies.
+fn read_low_delay(
+    bits: &mut BitReader,
+    profile: Profile,
+    channel_configuration: u8,
+) -> Result<(usize, Layout, HighsConfig)> {
+    let block = if bits.flag()? { 480 } else { 512 };
+    let enhanced = profile == Profile::EnhancedLowDelay;
+    let layout;
+    let mut highs = HighsConfig::Missing;
+    let more = if enhanced {
+        layout = Layout::from_number(channel_configuration)?;
+        true
+    } else {
+        if bits.flag()? {
+            bits.skip(14)?; // the delay of a stream this one depends on
+        }
+        let more = bits.flag()?;
+        layout = match channel_configuration {
+            0 => Layout::read(bits)?,
+            number => Layout::from_number(number)?,
+        };
+        more
+    };
+    if more && bits.bits(3)? != 0 {
+        return Err(DecodeError::Unsupported("protection against errors"));
+    }
+    if enhanced {
+        if bits.flag()? {
+            let (doubled, checksum) = (bits.flag()?, bits.flag()?);
+            let elements = layout.elements.iter();
+            let elements = elements.filter(|element| element.kind != ElementKind::LowFrequency);
+            let headers = elements.map(|_| Header::read(bits)).collect::<Result<_>>()?;
+            highs = HighsConfig::LowDelay { doubled, checksum, headers };
+        }
+        // Everything that follows can be left out. It is about more channels.
+        while bits.bits(4)? != 0 {
+            let mut size = bits.size(4)?;
+            if size == 15 {
+                size += bits.size(8)?;
+                if size == 15 + 255 {
+                    size += bits.size(16)?;
+                }
+            }
+            bits.skip(8 * size)?;
+        }
+    } else if more {
+        bits.flag()?; // reserved
+    }
+    if bits.bits(2)? > 1 {
+        return Err(DecodeError::Unsupported("protection against errors"));
+    }
+    Ok((block, layout, highs))
 }
 
 /// Reads what HE-AAC adds after the settings of plain AAC.
@@ -209,6 +301,27 @@ mod tests {
         assert_eq!(profile(&[0x12, 0x10]), Ok(Profile::LowComplexity));
         assert_eq!(profile(&[0x1a, 0x10]), Err(DecodeError::Unsupported("AAC SSR")));
         assert_eq!(profile(&[0x22, 0x10]), Ok(Profile::LongTerm));
+        assert_eq!(profile(&[0xba, 0x10, 0x00]), Ok(Profile::LowDelay));
+        assert_eq!(profile(&[0xf8, 0xe8, 0x40, 0x00]), Ok(Profile::EnhancedLowDelay));
+    }
+
+    #[test]
+    fn enhanced_low_delay() {
+        // Type 39, 24000 Hz, 6 channels, 480 samples, 000, high frequencies with twice the rate and
+        // a checksum, three headers of 16 bits, one extension with two bytes, and the end:
+        // 11111 000111 0110 0110 1 000 1 11, 3 times 0 0001 0010 011 00 00, 0011 0010 and 16 bits,
+        // 0000 00
+        let data = [0xf8, 0xec, 0xd1, 0xc2, 0x4c, 0x02, 0x4c, 0x02, 0x4c, 0x0c, 0xbf, 0xff, 0xc0];
+        let config = AudioConfig::new(&data).unwrap();
+        assert_eq!((config.sample_rate, config.block), (24000, 480));
+        let HighsConfig::LowDelay { doubled, checksum, headers } = config.highs else { panic!() };
+        assert!(doubled && checksum && headers.len() == 3 && headers[0] == headers[2]);
+        // The same without the high frequencies
+        let config = AudioConfig::new(&[0xf8, 0xec, 0xd0, 0x00]).unwrap();
+        assert_eq!(config.highs, HighsConfig::Missing);
+        // And with protection against errors
+        let protected = DecodeError::Unsupported("protection against errors");
+        assert_eq!(AudioConfig::new(&[0xf8, 0xec, 0xd8, 0x00]), Err(protected));
     }
 
     #[test]

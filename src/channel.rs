@@ -53,34 +53,40 @@ impl GroupBand {
 
 impl Arrangement {
     pub fn read(bits: &mut BitReader, bands: &'static Bands, profile: Profile) -> Result<Self> {
-        let (mut arrangement, predicted) = Self::read_shared(bits, bands)?;
+        let (mut arrangement, predicted) = Self::read_shared(bits, bands, profile)?;
         if predicted {
             arrangement.prediction = Prediction::read(bits, profile, arrangement.bands)?;
         }
         Ok(arrangement)
     }
 
-    /// Reads what a pair shares. Gives one for each channel, as their predictions can differ.
-    pub fn read_pair(
+    /// Reads all but the prediction, and whether there is data for that.
+    pub fn read_shared(
         bits: &mut BitReader,
         bands: &'static Bands,
         profile: Profile,
-    ) -> Result<[Self; 2]> {
-        let (mut left, predicted) = Self::read_shared(bits, bands)?;
-        if predicted {
-            left.prediction = Prediction::read(bits, profile, left.bands)?;
+    ) -> Result<(Self, bool)> {
+        if profile == Profile::EnhancedLowDelay {
+            // There is only one kind of window.
+            let (mut groups, prediction) = ([0; 8], Prediction::Missing);
+            groups[0] = 1;
+            let arrangement = Arrangement {
+                sequence: Sequence::Long,
+                shape: Shape::Sine,
+                bands: bits.size(6)?,
+                ends: bands.long,
+                groups,
+                group_count: 1,
+                prediction,
+            };
+            arrangement.check_count()?;
+            return Ok((arrangement, false));
         }
-        let mut right = left.clone();
-        if predicted && profile == Profile::LongTerm {
-            right.prediction = Prediction::read(bits, profile, right.bands)?;
-        }
-        Ok([left, right])
-    }
-
-    /// Reads all but the prediction, and whether there is data for that.
-    fn read_shared(bits: &mut BitReader, bands: &'static Bands) -> Result<(Self, bool)> {
         bits.flag()?; // reserved
         let arrangement = Self::read_windows(bits, bands)?;
+        if profile == Profile::LowDelay && arrangement.sequence != Sequence::Long {
+            return Err(DecodeError::Invalid("AAC LD only has long windows"));
+        }
         let predicted = !arrangement.is_short() && bits.flag()?;
         Ok((arrangement, predicted))
     }
@@ -216,20 +222,22 @@ impl Channel {
         let factors = read_factors(bits, &contents, gain)?;
         let short = arrangement.sequence == Sequence::Short;
         let mut pulses = Vec::new();
-        if bits.flag()? {
+        if profile != Profile::EnhancedLowDelay && bits.flag()? {
             if short {
                 return Err(DecodeError::Invalid("pulses in a block with short windows"));
             }
             pulses = read_pulses(bits, &arrangement)?;
         }
-        let shaping = match bits.flag()? {
-            true => {
-                Some(Shaping::read(bits, &arrangement, bands.filter_limits[short as usize], 5)?)
-            }
-            false => None,
-        };
-        if bits.flag()? {
-            return Err(DecodeError::Unsupported("gain control"));
+        const GAINS: DecodeError = DecodeError::Unsupported("gain control");
+        let shaped = bits.flag()?;
+        // AAC LD has the filters after this.
+        if profile == Profile::LowDelay && bits.flag()? {
+            return Err(GAINS);
+        }
+        let limit = bands.filter_limits[short as usize];
+        let shaping = shaped.then(|| Shaping::read(bits, &arrangement, limit, 5)).transpose()?;
+        if !matches!(profile, Profile::LowDelay | Profile::EnhancedLowDelay) && bits.flag()? {
+            return Err(GAINS);
         }
         let mut spectrum = Box::new([0.0; BLOCK]);
         for band in arrangement.group_bands() {
@@ -347,7 +355,7 @@ fn read_pulses(bits: &mut BitReader, arrangement: &Arrangement) -> Result<Vec<(u
     for _ in 0..count {
         position += bits.size(5)?;
         let height = bits.bits(4)? as i32;
-        if position >= BLOCK {
+        if position >= arrangement.window() {
             return Err(DecodeError::Invalid("a pulse is out of range"));
         }
         pulses.push((position, height));
