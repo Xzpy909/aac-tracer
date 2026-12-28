@@ -14,6 +14,11 @@ const PARAMETRIC: &[u8] = include_bytes!("data/parametric.aac");
 /// AAC Main and AAC LTP. The predictions are random, so they do not make the files smaller.
 const MAIN: &[u8] = include_bytes!("data/main.aac");
 const LONG_TERM: &[u8] = include_bytes!("data/ltp.aac");
+/// xHE-AAC with random content. `USAC_CHANGE` has other settings from its fifth packet on.
+const USAC: &[u8] = include_bytes!("data/usac.m4a");
+const USAC_HIGH: &[u8] = include_bytes!("data/usac-high.m4a");
+const USAC_CHANGE: &[u8] = include_bytes!("data/usac-change.m4a");
+const USAC_NOISE: &[u8] = include_bytes!("data/usac-noise.m4a");
 const SURROUND: &[u8] = include_bytes!("data/surround.m4a");
 
 fn decode_adts(file: &[u8]) -> Vec<Result<Vec<Frame>, DecodeError>> {
@@ -29,9 +34,20 @@ fn decode_adts(file: &[u8]) -> Vec<Result<Vec<Frame>, DecodeError>> {
         .collect()
 }
 
+/// The frames of an MP4 file without damage.
+fn decode_mp4(file: &[u8]) -> Vec<Frame> {
+    let (config, packets) = mp4::read(file).unwrap();
+    let mut decoder = Decoder::new(AudioConfig::new(&config).unwrap());
+    packets.iter().map(|packet| decoder.decode(packet).unwrap()).collect()
+}
+
 /// All samples of a file without damage.
 fn samples(file: &[u8]) -> Vec<i16> {
-    decode_adts(file).into_iter().flat_map(Result::unwrap).flat_map(|f| f.to_i16()).collect()
+    let frames = match file.get(4..8) {
+        Some(b"ftyp") => decode_mp4(file),
+        _ => decode_adts(file).into_iter().flat_map(Result::unwrap).collect(),
+    };
+    frames.iter().flat_map(Frame::to_i16).collect()
 }
 
 /// The expected files were made with FFmpeg.
@@ -100,6 +116,49 @@ fn stereo_from_one_channel() {
 }
 
 #[test]
+fn usac() {
+    check(USAC, include_bytes!("data/usac.s16"));
+}
+
+#[test]
+fn usac_with_high_frequencies() {
+    check(USAC_HIGH, include_bytes!("data/usac-high.s16"));
+    let frame = &decode_mp4(USAC_HIGH)[0];
+    assert_eq!((frame.sample_rate(), frame.channels()[0].len()), (48000, 2048));
+}
+
+/// The new settings come with a copy of the packet before, so the sound does not have to fade in.
+#[test]
+fn usac_with_new_settings() {
+    check(USAC_CHANGE, include_bytes!("data/usac-change.s16"));
+    let forms = decode_mp4(USAC_CHANGE)
+        .iter()
+        .map(|frame| (frame.sample_rate(), frame.channels().len()))
+        .collect::<Vec<_>>();
+    assert_eq!(forms[..4], [(44100, 2); 4]);
+    assert_eq!(forms[4..], [(48000, 1); 7]);
+}
+
+/// FFmpeg makes other noise and another stereo image, so this file was made with this decoder. The
+/// noise was the same as in FFmpeg when it started from the same number.
+#[test]
+fn usac_with_noise_and_turned_prediction() {
+    check(USAC_NOISE, include_bytes!("data/usac-noise.s16"));
+}
+
+#[test]
+fn usac_goes_on_at_an_independent_packet() {
+    let (config, packets) = mp4::read(USAC_CHANGE).unwrap();
+    let whole = decode_mp4(USAC_CHANGE);
+    let mut decoder = Decoder::new(AudioConfig::new(&config).unwrap());
+    // This packet needs the one before it.
+    assert!(matches!(decoder.decode(packets[3]), Err(DecodeError::Invalid(_))));
+    for (packet, frame) in packets.iter().zip(&whole).skip(4) {
+        assert_eq!(decoder.decode(packet).as_ref(), Ok(frame));
+    }
+}
+
+#[test]
 fn noise_is_as_loud_as_the_original() {
     // Noise is different in every decoder, so only the energy can be compared.
     let energy = |samples: &[i16]| samples.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
@@ -109,9 +168,7 @@ fn noise_is_as_loud_as_the_original() {
 
 #[test]
 fn channels_go_to_their_speakers() {
-    let (config, packets) = mp4::read(SURROUND).unwrap();
-    let mut decoder = Decoder::new(AudioConfig::new(&config).unwrap());
-    let frames: Vec<Frame> = packets.iter().map(|p| decoder.decode(p).unwrap()).collect();
+    let frames = decode_mp4(SURROUND);
     let tones = [
         (Speaker::FrontLeft, 300.0),
         (Speaker::FrontRight, 500.0),
@@ -171,20 +228,27 @@ fn damaged_files_do_not_panic() {
 #[test]
 fn random_packets_do_not_panic() {
     let mut random = Random(2);
-    let (config, packets) = mp4::read(SURROUND).unwrap();
-    for _ in 0..rounds() {
+    let files = [SURROUND, USAC, USAC_HIGH, USAC_CHANGE, USAC_NOISE];
+    let files = files.map(|file| mp4::read(file).unwrap());
+    for i in 0..files.len() * rounds() {
+        let (config, packets) = &files[i % files.len()];
         let mut config = config.clone();
-        let position = random.below(config.len());
-        config[position] ^= 1 << random.below(8);
+        // Most changed settings of xHE-AAC are not supported, so they are changed less often.
+        if i % 2 == 0 {
+            let position = random.below(config.len());
+            config[position] ^= 1 << random.below(8);
+        }
         let Ok(config) = AudioConfig::new(&config) else { continue };
         let mut decoder = Decoder::new(config);
-        for packet in &packets {
+        for packet in packets {
             let mut packet = packet.to_vec();
             for _ in 0..=random.below(4) {
                 let position = random.below(packet.len());
                 packet[position] = random.below(256) as u8;
             }
-            let _ = decoder.decode(&packet);
+            if let Ok(frame) = decoder.decode(&packet) {
+                assert!(frame.channels().iter().flatten().all(|sample| sample.is_finite()));
+            }
         }
         for size in [10, 100, 1000] {
             let packet: Vec<u8> = (0..size).map(|_| random.below(256) as u8).collect();

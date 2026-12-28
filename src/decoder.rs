@@ -16,6 +16,7 @@ use crate::prediction::{add_bands, Prediction, Predictor, Profile};
 use crate::stereo::{add_noise, join, read_mask, split_middle, Noise};
 use crate::subbands::{JoinHistory, Subbands, BANDS, LOW_BANDS};
 use crate::tables::bands::bands;
+use crate::usac::Usac;
 use std::collections::BTreeMap;
 
 /// Decodes the packets of a stream, one after the other.
@@ -33,6 +34,8 @@ pub struct Decoder {
     predictors: BTreeMap<(u32, u8, usize), Predictor>,
     /// What HE-AAC adds. It is there from the first packet that has high frequencies.
     extended: Option<Extended>,
+    /// Decodes xHE-AAC. Most of the rest is not used then.
+    usac: Option<Usac>,
 }
 
 impl Decoder {
@@ -55,6 +58,7 @@ impl Decoder {
             overlaps: vec![Overlap::new(config.profile == Profile::LongTerm); channels],
             coupling_overlaps: BTreeMap::new(),
             predictors: BTreeMap::new(),
+            usac: config.usac.as_ref().map(|usac| Usac::new(usac.clone())),
             config,
         }
     }
@@ -67,8 +71,15 @@ impl Decoder {
     ///
     /// The first frame only fades in, because every frame overlaps with the one before. The same
     /// goes for the first frame after an error.
+    ///
+    /// In xHE-AAC, most packets need the ones before. After an error, they give errors until there
+    /// is one that does not. The settings can change between two packets, and then the frames have
+    /// another sample rate or other speakers.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Frame> {
-        self.decode_block(&mut BitReader::new(packet))
+        match &mut self.usac {
+            Some(usac) => usac.decode(&self.filterbank, packet),
+            None => self.decode_block(&mut BitReader::new(packet)),
+        }
     }
 
     /// Decodes a packet of an ADTS stream. Most have one frame, but there can be up to four.

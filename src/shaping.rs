@@ -26,11 +26,17 @@ struct Filter {
 const LONGEST: usize = 20;
 
 impl Shaping {
-    /// Reads the filters. They do not reach above the band `limit`.
-    pub fn read(bits: &mut BitReader, arrangement: &Arrangement, limit: usize) -> Result<Self> {
+    /// Reads the filters. They do not reach above the band `limit`. For long windows, the length of
+    /// a filter has `long_order_bits` bits.
+    pub fn read(
+        bits: &mut BitReader,
+        arrangement: &Arrangement,
+        limit: usize,
+        long_order_bits: u32,
+    ) -> Result<Self> {
         let short = arrangement.sequence == Sequence::Short;
         let (windows, count_bits, length_bits, order_bits, highest_order) =
-            if short { (8, 1, 4, 3, 7) } else { (1, 2, 6, 5, LONGEST) };
+            if short { (8, 1, 4, 3, 7) } else { (1, 2, 6, long_order_bits, LONGEST) };
         let limit = limit.min(arrangement.bands);
         let mut filters = Vec::new();
         for window in 0..windows {

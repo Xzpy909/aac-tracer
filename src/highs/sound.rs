@@ -107,7 +107,11 @@ impl Channel {
     ) {
         let mut all = [0.0; BEFORE + BLOCK];
         all[..BEFORE].copy_from_slice(&self.samples);
-        all[BEFORE..].copy_from_slice(samples);
+        // The filters square the samples, so those of damaged files must not be too large.
+        const LOUDEST: f32 = 1e6;
+        for (all, sample) in all[BEFORE..].iter_mut().zip(samples) {
+            *all = sample.clamp(-LOUDEST, LOUDEST);
+        }
         self.samples.copy_from_slice(&all[BLOCK..]);
         space.low[..BACK + EXTRA].copy_from_slice(&self.low);
         let parts = all.windows(BEFORE + LOW_BANDS).step_by(LOW_BANDS);
@@ -120,7 +124,7 @@ impl Channel {
         space.columns[EXTRA..].fill(Column::ZERO);
         let (mut start, mut low_end) = (0, LOW_BANDS);
         if let Some((side, header, bands)) = side {
-            self.copy(side, bands, space);
+            self.copy(side, header, bands, space);
             self.adjust(side, header, bands, &mut space.columns);
             start = 2 * side.grid.borders[0];
             low_end = bands.low_end;
@@ -145,7 +149,7 @@ impl Channel {
 
     /// Copies low subbands to higher ones. A filter makes them less like tones where the stream
     /// asks for it.
-    fn copy(&mut self, side: &Side, bands: &Bands, space: &mut Space) {
+    fn copy(&mut self, side: &Side, header: &Header, bands: &Bands, space: &mut Space) {
         for (i, &mode) in side.whitening.iter().enumerate() {
             let goal = match (mode, self.whitening[i]) {
                 (0, 1) | (1, 0) => 0.6,
@@ -164,6 +168,7 @@ impl Channel {
         let borders = &side.grid.borders;
         let range = 2 * borders[0]..2 * borders[borders.len() - 1];
         space.columns[range.clone()].fill(Column::ZERO);
+        let gains = header.flat.then(|| flat_gains(&space.low[BACK..][range.clone()], bands.start));
         let filtered = self.filter.iter().any(|&strength| strength > 0.0);
         let predictions = filtered.then(|| predictions(&space.low, bands.low_end));
         for patch in &bands.patches {
@@ -212,6 +217,14 @@ impl Channel {
                         + last.1[i] * first.0[i]
                         + before.0[i] * second.1[i]
                         + before.1[i] * second.0[i];
+                }
+            }
+            if let Some(gains) = &gains {
+                for target in &mut space.columns[range.clone()] {
+                    for (i, gain) in gains[from.clone()].iter().enumerate() {
+                        target.re[patch.to + i] *= gain;
+                        target.im[patch.to + i] *= gain;
+                    }
                 }
             }
         }
@@ -362,6 +375,42 @@ impl Channel {
         self.tones = tones;
         self.attack = grid.attack == Some(grid.envelopes());
     }
+}
+
+/// Gains that make the lowest `count` subbands about equally loud. They follow a smooth curve, so
+/// that the details stay.
+fn flat_gains(columns: &[LowColumn], count: usize) -> Vec<f32> {
+    let levels: Vec<f64> = (0..count)
+        .map(|k| {
+            let sum: f32 = columns.iter().map(|c| c.re[k] * c.re[k] + c.im[k] * c.im[k]).sum();
+            10.0 * (1.0 + f64::from(sum) / columns.len() as f64).log10()
+        })
+        .collect();
+    // The curve is the polynomial of degree 3 that is closest to the levels. It is a sum of
+    // polynomials that do not have anything in common. The first of them is constant, so the others
+    // are the difference to the mean.
+    let product = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let mut curve = vec![0.0; count];
+    let mut parts: Vec<Vec<f64>> = Vec::new();
+    for degree in 0..4 {
+        let mut part: Vec<f64> =
+            (0..count).map(|k| (k as f64 / count as f64 - 0.5).powi(degree)).collect();
+        for other in &parts {
+            let factor = product(&part, other);
+            part.iter_mut().zip(other).for_each(|(value, other)| *value -= factor * other);
+        }
+        let size = product(&part, &part).sqrt();
+        if size < 1e-9 {
+            break; // there are too few subbands
+        }
+        part.iter_mut().for_each(|value| *value /= size);
+        if degree > 0 {
+            let factor = product(&part, &levels);
+            curve.iter_mut().zip(&part).for_each(|(sum, value)| *sum += factor * value);
+        }
+        parts.push(part);
+    }
+    curve.into_iter().map(|level| 10f64.powf(-level / 20.0) as f32).collect()
 }
 
 fn scaled(value: Complex, factor: f32) -> Complex {

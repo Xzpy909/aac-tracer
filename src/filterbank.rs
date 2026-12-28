@@ -21,6 +21,8 @@ pub(crate) enum Sequence {
     Short,
     /// Goes from short to long windows.
     Stop,
+    /// A long window between short ones. Only xHE-AAC has it.
+    StopStart,
 }
 
 /// The shape of a fade.
@@ -53,6 +55,11 @@ impl Overlap {
     pub fn new(history: bool) -> Self {
         let history = vec![0.0; if history { 2 * BLOCK } else { 0 }];
         Overlap { samples: vec![0.0; BLOCK], shape: Shape::Sine, history }
+    }
+
+    /// The shape at the end of the last block.
+    pub fn shape(&self) -> Shape {
+        self.shape
     }
 }
 
@@ -123,7 +130,11 @@ impl Filterbank {
             window[FLAT..FLAT + SHORT].copy_from_slice(&self.short_windows[shape as usize]);
             Cow::Owned(window)
         };
-        [window(sequence == Sequence::Stop, before), window(sequence == Sequence::Start, after)]
+        let both = sequence == Sequence::StopStart;
+        [
+            window(both || sequence == Sequence::Stop, before),
+            window(both || sequence == Sequence::Start, after),
+        ]
     }
 
     /// Predicts the spectrum of the next block from the sound `lag` samples before it. The block has

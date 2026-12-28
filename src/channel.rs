@@ -35,6 +35,11 @@ pub(crate) struct GroupBand {
 }
 
 impl GroupBand {
+    /// Where the band starts in its windows.
+    pub fn start(&self) -> usize {
+        self.start
+    }
+
     /// Where the coefficients of the band are, for each window.
     pub fn ranges(self) -> impl Iterator<Item = std::ops::Range<usize>> {
         (self.first_window..self.end_window)
@@ -71,6 +76,36 @@ impl Arrangement {
     /// Reads all but the prediction, and whether there is data for that.
     fn read_shared(bits: &mut BitReader, bands: &'static Bands) -> Result<(Self, bool)> {
         bits.flag()?; // reserved
+        let arrangement = Self::read_windows(bits, bands)?;
+        let predicted = !arrangement.is_short() && bits.flag()?;
+        Ok((arrangement, predicted))
+    }
+
+    /// Reads the arrangement of a block of xHE-AAC. `last` is from the block before.
+    pub fn read_usac(bits: &mut BitReader, bands: &'static Bands, last: Sequence) -> Result<Self> {
+        let mut arrangement = Self::read_windows(bits, bands)?;
+        // There is no number for long windows between short ones.
+        let after_short = matches!(last, Sequence::Start | Sequence::Short | Sequence::StopStart);
+        if arrangement.sequence == Sequence::Start && after_short {
+            arrangement.sequence = Sequence::StopStart;
+        }
+        Ok(arrangement)
+    }
+
+    /// Reads the number of bands again. For xHE-AAC, as the channels of a pair can have different ones.
+    pub fn read_count(&mut self, bits: &mut BitReader) -> Result<()> {
+        self.bands = bits.size(if self.is_short() { 4 } else { 6 })?;
+        self.check_count()
+    }
+
+    fn check_count(&self) -> Result<()> {
+        if self.bands > self.ends.len() {
+            return Err(DecodeError::Invalid("there are too many bands"));
+        }
+        Ok(())
+    }
+
+    fn read_windows(bits: &mut BitReader, bands: &'static Bands) -> Result<Self> {
         let sequence = match bits.bits(2)? {
             0 => Sequence::Long,
             1 => Sequence::Start,
@@ -80,7 +115,6 @@ impl Arrangement {
         let shape = if bits.flag()? { Shape::Kaiser } else { Shape::Sine };
         let (count, ends);
         let (mut groups, mut group_count) = ([0; 8], 0);
-        let mut predicted = false;
         if sequence == Sequence::Short {
             count = bits.size(4)?;
             ends = bands.short;
@@ -94,15 +128,12 @@ impl Arrangement {
             count = bits.size(6)?;
             ends = bands.long;
             (groups[0], group_count) = (1, 1);
-            predicted = bits.flag()?;
-        }
-        if count > ends.len() {
-            return Err(DecodeError::Invalid("there are too many bands"));
         }
         let prediction = Prediction::Missing;
         let arrangement =
             Arrangement { sequence, shape, bands: count, ends, groups, group_count, prediction };
-        Ok((arrangement, predicted))
+        arrangement.check_count()?;
+        Ok(arrangement)
     }
 
     pub fn is_short(&self) -> bool {
@@ -182,7 +213,9 @@ impl Channel {
             pulses = read_pulses(bits, &arrangement)?;
         }
         let shaping = match bits.flag()? {
-            true => Some(Shaping::read(bits, &arrangement, bands.filter_limits[short as usize])?),
+            true => {
+                Some(Shaping::read(bits, &arrangement, bands.filter_limits[short as usize], 5)?)
+            }
             false => None,
         };
         if bits.flag()? {

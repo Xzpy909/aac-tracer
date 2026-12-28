@@ -9,7 +9,7 @@ use crate::tables::subbands::START_OFFSETS;
 pub(crate) const NOISE_BANDS: usize = 5;
 
 /// Settings that stay until the stream has new ones.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Header {
     /// What the bands depend on.
     pub tuning: Tuning,
@@ -22,13 +22,15 @@ pub(crate) struct Header {
     pub separate: bool,
     /// Changes of the gain are smooth.
     pub smooth: bool,
+    /// Makes the low frequencies equally loud before they are copied. Only xHE-AAC has this.
+    pub flat: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tuning {
     start: usize,
     stop: usize,
-    crossover: usize,
+    pub crossover: usize,
     /// How fine the bands are. With 0 they all have the same width.
     scale: u8,
     alternate: bool,
@@ -52,6 +54,8 @@ pub(crate) struct Bands {
     pub patches: Vec<Patch>,
     /// Where the low frequencies end. The high ones can start later, because there may be a gap.
     pub low_end: usize,
+    /// The first of all bands, which is below `low_end` if some are not used.
+    pub start: usize,
 }
 
 const WRONG: DecodeError = DecodeError::Invalid("the bands of the high frequencies are wrong");
@@ -61,6 +65,22 @@ impl Header {
         let coarse = bits.flag()?;
         let (start, stop, crossover) = (bits.size(4)?, bits.size(4)?, bits.size(3)?);
         bits.skip(2)?;
+        Self::read_rest(bits, coarse, start, stop, crossover)
+    }
+
+    /// Reads a header of xHE-AAC. It stores `coarse`, `crossover` and `flat` in another place.
+    pub fn read_short(bits: &mut BitReader) -> Result<Self> {
+        let (start, stop) = (bits.size(4)?, bits.size(4)?);
+        Self::read_rest(bits, false, start, stop, 0)
+    }
+
+    fn read_rest(
+        bits: &mut BitReader,
+        coarse: bool,
+        start: usize,
+        stop: usize,
+        crossover: usize,
+    ) -> Result<Self> {
         let (more_tuning, more_limits) = (bits.flag()?, bits.flag()?);
         let (mut scale, mut alternate, mut noise_bands) = (2, true, 2);
         if more_tuning {
@@ -75,6 +95,7 @@ impl Header {
             limiter_gain: 2,
             separate: true,
             smooth: false,
+            flat: false,
         };
         if more_limits {
             header.limiter_bands = bits.bits(2)? as u8;
@@ -139,7 +160,7 @@ impl Bands {
         }
         let patches = patches(&all, from, to, rate)?;
         let limiter = limiter_bands(&coarse, &patches, header.limiter_bands);
-        Ok(Bands { fine, coarse, noise, limiter, patches, low_end: from })
+        Ok(Bands { fine, coarse, noise, limiter, patches, low_end: from, start: all[0] })
     }
 
     /// The bands of an envelope with fine or coarse resolution.
@@ -172,6 +193,8 @@ fn first_band(rate: u32, number: usize) -> usize {
 fn last_band(rate: u32, number: usize) -> usize {
     let lowest =
         band_at([6000, 8000, 10000][usize::from(rate >= 32000) + usize::from(rate >= 64000)], rate);
+    // It is higher only for very low rates, which have no high frequencies.
+    let lowest = lowest.min(BANDS);
     let mut widths = widths(lowest, BANDS, 13);
     widths.sort_unstable();
     lowest + widths[..number].iter().sum::<usize>()
@@ -341,6 +364,7 @@ mod tests {
                     limiter_gain: 0,
                     separate: true,
                     smooth: false,
+                    flat: false,
                 };
                 let Ok(bands) = Bands::new(&header, rate) else { continue };
                 good += 1;
