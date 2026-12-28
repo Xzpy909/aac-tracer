@@ -17,7 +17,7 @@ In development. What works:
 - HE-AAC version 1 and 2, with high frequencies (SBR) and stereo from one channel (parametric
   stereo)
 - AAC Main and AAC LTP, which predict from earlier blocks
-- The music part of xHE-AAC (USAC), with one or two times the sample rate of the core
+- xHE-AAC (USAC) for music and speech, with one or two times the sample rate of the core
 - Reading `.aac` files (ADTS), and packets from containers such as MP4 and Matroska
 
 The sound is the same as with FFmpeg in the AAC-LC and HE-AAC version 1 files of its test suite. The
@@ -28,12 +28,11 @@ Parametric stereo is the baseline version of the format. It leaves out the diffe
 uses 20 bands when a file has 34. The samples of files that have these differ more from FFmpeg.
 
 On one core of a desktop computer, a second of stereo sound takes about 0.4 milliseconds in AAC-LC
-and 0.8 milliseconds in HE-AAC. xHE-AAC takes about 2.5 times as long as AAC-LC. A stereo decoder
-keeps 25 KB for AAC-LC and 90 KB for HE-AAC.
+and 0.8 milliseconds in HE-AAC. xHE-AAC takes about 2.5 times as long as AAC-LC, and speech in it up
+to 3 times as long as music. A stereo decoder keeps 25 KB for AAC-LC and 90 KB for HE-AAC.
 
 xHE-AAC is not complete. Packets that need one of these give an error that says so:
 
-- the speech part of the format, which is mainly for low bit rates
 - stereo from one channel (MPEG Surround)
 - the new kinds of high frequencies: harmonic, shaped in time, predicted, or with four times the
   sample rate
@@ -64,6 +63,18 @@ main exceptions, where FFmpeg does not do what the format says:
 - When a stream starts, the packets that are repeated in the first one are not decoded. The sound
   only fades in then.
 - Channels for low frequencies (LFE) are read with two bits too many.
+
+FFmpeg does not have the speech part, so it was compared with FDK AAC 2.0.2 on random streams. In
+about 99 percent of the short pieces that were compared, the difference is below 2 percent of the
+sound. It looks like rounding, because FDK AAC calculates with integers. There are three known
+exceptions:
+
+- FDK AAC keeps the window shape of the last music block in blocks of speech with a spectrum. Here
+  it is always a sine, as in libxaac. This only matters if that music block has the other shape.
+- In music blocks with mid and side channels, FDK AAC shapes the noise after it has made left and
+  right, even when the file asks for the other order.
+- After speech with pulses, a music block should have a correction. Without one, FDK AAC makes
+  another transition.
 
 ## Use
 
@@ -96,7 +107,8 @@ cargo run --release --example aacdec -- input.m4a output.wav
 
 The decoder is new code. How the format works was learned from the AAC decoder that PacketVideo
 made for Android. The tables in `src/tables` are taken from it. For xHE-AAC, the source was libxaac,
-which Ittiam Systems made for Android. The tables in `src/tables/usac.rs` are from there.
+which Ittiam Systems made for Android. The tables in `src/tables/usac.rs` and
+`src/tables/speech.rs` are from there.
 
 ## License
 
@@ -104,5 +116,5 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT), at your option.
 
 The files in `src/tables` are an exception. They are licensed under the Apache License, Version 2.0
-only. `usac.rs` is Copyright (C) 2018 The Android Open Source Project, and was originally developed
-by Ittiam Systems. The others are Copyright (C) 1998-2009 PacketVideo.
+only. `usac.rs` and `speech.rs` are Copyright (C) 2018 The Android Open Source Project, and were
+originally developed by Ittiam Systems. The others are Copyright (C) 1998-2009 PacketVideo.

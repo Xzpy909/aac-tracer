@@ -179,9 +179,11 @@ impl Prediction {
             }
             let mut last = last.as_deref();
             let Arrangement { sequence, shape, .. } = *arrangement;
+            let mut start = before;
             for (first, turned) in first.chunks(window).zip(turned.chunks_mut(window)) {
-                turn(first, last, sequence, [before, shape], turned);
+                turn(first, last, sequence, [start, shape], turned);
                 last = Some(first);
+                start = shape;
             }
         }
         for band in arrangement.group_bands() {
