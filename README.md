@@ -16,6 +16,7 @@ In development. What works:
 - AAC-LC, the usual kind of AAC, with 8000 to 96000 Hz and up to 8 channels
 - HE-AAC version 1 and 2, with high frequencies (SBR) and stereo from one channel (parametric
   stereo)
+- AAC Main and AAC LTP, which predict from earlier blocks
 - Reading `.aac` files (ADTS), and packets from containers such as MP4 and Matroska
 
 The sound is the same as with FFmpeg in the AAC-LC and HE-AAC version 1 files of its test suite. The
@@ -30,7 +31,14 @@ and 0.8 milliseconds in HE-AAC. A stereo decoder keeps 25 KB for AAC-LC and 90 K
 
 xHE-AAC (USAC) may follow later.
 
-AAC Main, SSR, LTP, LD, ELD and USAC, and AAC-LC with 960 samples in a block, are not supported.
+AAC SSR, LD, ELD and USAC, and blocks with 960 samples, are not supported. `.aac` files that say they
+are SSR are decoded as AAC-LC, because they usually are. Real SSR would sound wrong.
+
+After a damaged packet, the next one only fades in, like the first one of a file.
+
+In a few cases AAC Main and LTP differ from FFmpeg on purpose. FFmpeg uses old prediction flags for
+bands that a packet of AAC Main does not store. In AAC LTP, it leaves out the prediction of a right
+channel if the left one has none.
 
 ## Use
 

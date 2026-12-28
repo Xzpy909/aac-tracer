@@ -23,8 +23,11 @@ pub struct AdtsPacket<'a> {
 
 impl AdtsPacket<'_> {
     /// The settings to make a [`Decoder`](crate::Decoder) with.
+    ///
+    /// SSR is taken for LC, because files that say they are SSR usually are not. Real SSR would
+    /// sound wrong.
     pub fn config(&self) -> Result<AudioConfig> {
-        AudioConfig::from_adts(self.sample_rate, self.channel_configuration)
+        AudioConfig::from_adts(self.object_type, self.sample_rate, self.channel_configuration)
     }
 }
 

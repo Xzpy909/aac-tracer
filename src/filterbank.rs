@@ -1,11 +1,14 @@
 //! Turns the spectrum into sound.
 
+use std::borrow::Cow;
 use std::f64::consts::PI;
 
 /// Samples per channel in a block.
 pub(crate) const BLOCK: usize = 1024;
 /// Samples per channel in one of the eight short parts of a block.
 pub(crate) const SHORT: usize = BLOCK / 8;
+/// Where the short fade is in a half that is made for the change to short windows.
+const FLAT: usize = (BLOCK - SHORT) / 2;
 
 /// How the 2048 samples that come from a block fade in and out. Neighbors overlap by half.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,11 +44,15 @@ pub(crate) struct Filterbank {
 pub(crate) struct Overlap {
     samples: Vec<f32>,
     shape: Shape,
+    /// The results of the last two blocks, or nothing if they are not needed.
+    history: Vec<f32>,
 }
 
 impl Overlap {
-    pub fn new() -> Self {
-        Overlap { samples: vec![0.0; BLOCK], shape: Shape::Sine }
+    /// The state before the first block. With `history` it can predict.
+    pub fn new(history: bool) -> Self {
+        let history = vec![0.0; if history { 2 * BLOCK } else { 0 }];
+        Overlap { samples: vec![0.0; BLOCK], shape: Shape::Sine, history }
     }
 }
 
@@ -68,10 +75,6 @@ impl Filterbank {
         shape: Shape,
         overlap: &mut Overlap,
     ) -> Vec<f32> {
-        // Where the short fade is in a half that is made for the change to short windows
-        const FLAT: usize = (BLOCK - SHORT) / 2;
-        let long_in = &self.long_windows[overlap.shape as usize];
-        let long_out = &self.long_windows[shape as usize];
         let short_in = &self.short_windows[overlap.shape as usize];
         let short_out = &self.short_windows[shape as usize];
         let mut samples = std::mem::take(&mut overlap.samples);
@@ -91,26 +94,80 @@ impl Filterbank {
         } else {
             let mut cosines = [0.0; BLOCK];
             self.long.cosines(spectrum, &mut cosines);
-            // Next to a short window, the block is silent first and then has a short fade.
-            let edge = |fade: &[f32]| {
-                let mut window = [1.0; BLOCK];
-                window[..FLAT].fill(0.0);
-                window[FLAT..FLAT + SHORT].copy_from_slice(fade);
-                window
-            };
-            if sequence == Sequence::Stop {
-                add_rise(&mut samples, &cosines, &edge(short_in));
-            } else {
-                add_rise(&mut samples, &cosines, long_in);
-            }
-            if sequence == Sequence::Start {
-                add_fall(&mut rest, &cosines, &edge(short_out));
-            } else {
-                add_fall(&mut rest, &cosines, long_out);
+            let [rise, fall] = self.windows(sequence, overlap.shape, shape);
+            add_rise(&mut samples, &cosines, &rise);
+            add_fall(&mut rest, &cosines, &fall);
+        }
+        if !overlap.history.is_empty() {
+            overlap.history.copy_within(BLOCK.., 0);
+            // Predictions that go on for long in damaged files must not grow without end.
+            const LOUDEST: f32 = 1e6;
+            for (kept, sample) in overlap.history[BLOCK..].iter_mut().zip(&samples) {
+                *kept = sample.clamp(-LOUDEST, LOUDEST);
             }
         }
-        *overlap = Overlap { samples: rest, shape };
+        (overlap.samples, overlap.shape) = (rest, shape);
         samples
+    }
+
+    /// The windows of a block without short ones, for both halves. The second one is from back to
+    /// front.
+    fn windows(&self, sequence: Sequence, before: Shape, after: Shape) -> [Cow<'_, [f32]>; 2] {
+        let window = |edge: bool, shape: Shape| {
+            if !edge {
+                return Cow::Borrowed(&self.long_windows[shape as usize][..]);
+            }
+            // Next to a short window, the block is silent first and then has a short fade.
+            let mut window = vec![1.0; BLOCK];
+            window[..FLAT].fill(0.0);
+            window[FLAT..FLAT + SHORT].copy_from_slice(&self.short_windows[shape as usize]);
+            Cow::Owned(window)
+        };
+        [window(sequence == Sequence::Stop, before), window(sequence == Sequence::Start, after)]
+    }
+
+    /// Predicts the spectrum of the next block from the sound `lag` samples before it. The block has
+    /// no short windows.
+    pub fn predict(
+        &self,
+        lag: usize,
+        factor: f32,
+        sequence: Sequence,
+        shape: Shape,
+        overlap: &Overlap,
+    ) -> [f32; BLOCK] {
+        // The start of the next block is known in part. After that there is silence.
+        let mut sound = vec![0.0; 2 * BLOCK];
+        let known = overlap.history.iter().chain(&overlap.samples).skip(2 * BLOCK - lag);
+        sound.iter_mut().zip(known).for_each(|(sample, known)| *sample = known * factor);
+        self.spectrum(&mut sound, sequence, overlap.shape, shape)
+    }
+
+    /// The opposite of `run`: gives the spectrum of 2048 samples.
+    fn spectrum(
+        &self,
+        sound: &mut [f32],
+        sequence: Sequence,
+        before: Shape,
+        after: Shape,
+    ) -> [f32; BLOCK] {
+        let [rise, fall] = self.windows(sequence, before, after);
+        let (first, second) = sound.split_at_mut(BLOCK);
+        first.iter_mut().zip(&*rise).for_each(|(sample, factor)| *sample *= factor);
+        second.iter_mut().zip(fall.iter().rev()).for_each(|(sample, factor)| *sample *= factor);
+        // The symmetries of the cosines fold the samples to half of their number.
+        const HALF: usize = BLOCK / 2;
+        let folded = std::array::from_fn(|i| {
+            if i < HALF {
+                -second[HALF - 1 - i] - second[HALF + i]
+            } else {
+                first[i - HALF] - first[BLOCK + HALF - 1 - i]
+            }
+        });
+        let mut spectrum = [0.0; BLOCK];
+        self.long.cosines(&folded, &mut spectrum);
+        // That transform divides by the size. The format has a factor of 2 here instead.
+        spectrum.map(|value| value * (2 * BLOCK) as f32)
     }
 }
 
@@ -440,7 +497,7 @@ mod tests {
     #[test]
     fn windows_follow_their_definition() {
         let spectrum: [f32; BLOCK] = noise(BLOCK).try_into().unwrap();
-        let mut overlap = Overlap::new();
+        let mut overlap = Overlap::new(false);
         let first = Filterbank::new().run(&spectrum, Sequence::Long, Shape::Sine, &mut overlap);
         for (n, &sample) in first.iter().chain(&overlap.samples).enumerate().step_by(7) {
             let time = n as f64 + 0.5;
@@ -451,6 +508,36 @@ mod tests {
             let window = (PI / (2 * BLOCK) as f64 * time).sin();
             assert!((sum / BLOCK as f64 * window - f64::from(sample)).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn spectrum_is_the_opposite() {
+        let filterbank = Filterbank::new();
+        let sound = noise(5 * BLOCK);
+        let (sine, kaiser) = (Shape::Sine, Shape::Kaiser);
+        // The shape at the start of each block, and at its end
+        let blocks = [
+            (Sequence::Long, sine, sine),
+            (Sequence::Long, sine, kaiser),
+            (Sequence::Start, kaiser, sine),
+            (Sequence::Stop, sine, kaiser),
+        ];
+        let mut overlap = Overlap::new(true);
+        for (i, (sequence, before, after)) in blocks.into_iter().enumerate() {
+            let mut part = sound[i * BLOCK..(i + 2) * BLOCK].to_vec();
+            let spectrum = filterbank.spectrum(&mut part, sequence, before, after);
+            let result = filterbank.run(&spectrum, sequence, after, &mut overlap);
+            if i > 0 {
+                let expected = &sound[i * BLOCK..];
+                assert!(result.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-5), "{i}");
+            }
+        }
+        // The last two results are kept.
+        let kept = overlap.history.iter().zip(&sound[2 * BLOCK..]);
+        assert!(
+            kept.clone().count() == 2 * BLOCK
+                && kept.into_iter().all(|(a, b)| (a - b).abs() < 1e-5)
+        );
     }
 
     #[test]

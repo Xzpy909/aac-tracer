@@ -3,6 +3,7 @@
 use crate::bits::BitReader;
 use crate::channels::Layout;
 use crate::error::{DecodeError, Result};
+use crate::prediction::Profile;
 
 /// The sample rates that have a number in the stream.
 pub(crate) const SAMPLE_RATES: [u32; 13] =
@@ -14,6 +15,7 @@ pub(crate) const SAMPLE_RATES: [u32; 13] =
 /// `AudioSpecificConfig`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioConfig {
+    pub(crate) profile: Profile,
     pub(crate) sample_rate: u32,
     /// The number of the bands to use, which depend on the sample rate.
     pub(crate) rate_index: usize,
@@ -36,7 +38,9 @@ pub(crate) enum HighsConfig {
     },
 }
 
+const MAIN: u32 = 1;
 const LC: u32 = 2;
+const LTP: u32 = 4;
 const SBR: u32 = 5;
 const PARAMETRIC_STEREO: u32 = 29;
 
@@ -58,16 +62,16 @@ impl AudioConfig {
             };
             object_type = read_object_type(&mut bits)?;
         }
-        if object_type != LC {
-            return Err(DecodeError::Unsupported(match object_type {
-                1 => "AAC Main",
-                3 => "AAC SSR",
-                4 => "AAC LTP",
-                23 => "AAC LD",
-                39 => "AAC ELD",
-                42 => "USAC",
-                _ => "this type of MPEG-4 audio",
-            }));
+        let unsupported = match object_type {
+            MAIN | LC | LTP => None,
+            3 => Some("AAC SSR"),
+            23 => Some("AAC LD"),
+            39 => Some("AAC ELD"),
+            42 => Some("USAC"),
+            _ => Some("this type of MPEG-4 audio"),
+        };
+        if let Some(what) = unsupported {
+            return Err(DecodeError::Unsupported(what));
         }
         if bits.flag()? {
             return Err(DecodeError::Unsupported("blocks with 960 samples"));
@@ -75,7 +79,7 @@ impl AudioConfig {
         if bits.flag()? {
             bits.skip(14)?; // the delay of a stream this one depends on
         }
-        bits.flag()?; // has nothing to say for LC
+        bits.flag()?; // has nothing to say for these types
         let layout = match channel_configuration {
             0 => Some(Layout::read(&mut bits)?),
             number => Some(Layout::from_number(number)?),
@@ -84,17 +88,36 @@ impl AudioConfig {
             // Old decoders do not look at what follows, so nothing here is an error.
             highs = read_extension(&mut bits, sample_rate).unwrap_or(HighsConfig::Unknown);
         }
-        Ok(AudioConfig { sample_rate, rate_index, layout, highs })
+        let profile = profile(object_type, rate_index);
+        Ok(AudioConfig { profile, sample_rate, rate_index, layout, highs })
     }
 
     /// The settings in the header of an ADTS packet.
-    pub(crate) fn from_adts(sample_rate: u32, channel_configuration: u8) -> Result<Self> {
+    pub(crate) fn from_adts(
+        object_type: u8,
+        sample_rate: u32,
+        channel_configuration: u8,
+    ) -> Result<Self> {
         let layout = match channel_configuration {
             0 => None,
             number => Some(Layout::from_number(number)?),
         };
         let rate_index = rate_index(sample_rate);
-        Ok(AudioConfig { sample_rate, rate_index, layout, highs: HighsConfig::Unknown })
+        Ok(AudioConfig {
+            profile: profile(u32::from(object_type), rate_index),
+            sample_rate,
+            rate_index,
+            layout,
+            highs: HighsConfig::Unknown,
+        })
+    }
+}
+
+fn profile(object_type: u32, rate_index: usize) -> Profile {
+    match object_type {
+        MAIN => Profile::main(rate_index),
+        LTP => Profile::LongTerm,
+        _ => Profile::LowComplexity,
     }
 }
 
@@ -161,6 +184,15 @@ mod tests {
         // And with a mark for parametric stereo: 10101001000 1
         let stereo = AudioConfig::new(&[0x13, 0x08, 0x56, 0xe5, 0x9d, 0x48, 0x80]).unwrap();
         assert_eq!(stereo.highs, HighsConfig::Present { doubled: true, stereo: true });
+    }
+
+    #[test]
+    fn object_types() {
+        let profile = |data| AudioConfig::new(data).map(|config| config.profile);
+        assert_eq!(profile(&[0x0a, 0x10]), Ok(Profile::Main { bands: 40 }));
+        assert_eq!(profile(&[0x12, 0x10]), Ok(Profile::LowComplexity));
+        assert_eq!(profile(&[0x1a, 0x10]), Err(DecodeError::Unsupported("AAC SSR")));
+        assert_eq!(profile(&[0x22, 0x10]), Ok(Profile::LongTerm));
     }
 
     #[test]
