@@ -182,3 +182,6 @@ The files in `src/tables` are an exception. They are licensed under the Apache L
 only. `usac.rs`, `speech.rs`, `surround.rs`, `levels.rs`, `low_delay.rs` and a part of `bands.rs`
 are Copyright (C) 2018 The Android Open Source Project, and were originally developed by Ittiam
 Systems. The others are Copyright (C) 1998-2009 PacketVideo.
+
+The copyright and the credits are also in [NOTICE](NOTICE). Please keep that file when you pass the
+decoder on.
