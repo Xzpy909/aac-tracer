@@ -1,0 +1,28 @@
+aac-tracer
+Copyright (c) 2026 xzpy
+https://github.com/Xzpy909/aac-tracer
+
+An AAC audio decoder in Rust, licensed under either of the Apache License, Version 2.0
+(LICENSE-APACHE) or the MIT license (LICENSE-MIT), at your option. The files in src/tables are an
+exception: they contain tables from the two projects below, in a changed form, and are licensed
+under the Apache License, Version 2.0 only.
+
+
+The AAC decoder by PacketVideo, from Android
+--------------------------------------------
+Copyright (C) 1998-2009 PacketVideo
+Licensed under the Apache License, Version 2.0
+
+Source of the tables in huffman.rs, subbands.rs and trees.rs, and of most of those in bands.rs. How
+AAC-LC and HE-AAC work was learned from it.
+
+
+libxaac, from Android
+---------------------
+Copyright (C) 2018 The Android Open Source Project
+Originally developed and contributed by Ittiam Systems Pvt. Ltd, Bangalore
+https://github.com/ittiam-systems/libxaac
+Licensed under the Apache License, Version 2.0
+
+Source of the tables in usac.rs, speech.rs, surround.rs, levels.rs and low_delay.rs, and of those for
+blocks of 512 and 480 samples in bands.rs. How xHE-AAC, AAC LD and AAC ELD work was learned from it.
