@@ -48,13 +48,42 @@ pub(crate) struct Overlap {
     shape: Shape,
     /// The results of the last two blocks, or nothing if they are not needed.
     history: Vec<f32>,
+    /// The last results of a transform, for one that needs another fade: from the center of the
+    /// overlap on, with the opposite sign. The first half is the same in reverse.
+    end: Vec<f32>,
+    /// The rising window of the next block, when it is a special one.
+    rise: Option<Vec<f32>>,
 }
 
 impl Overlap {
     /// The state before the first block. With `history` it can predict.
     pub fn new(history: bool) -> Self {
         let history = vec![0.0; if history { 2 * BLOCK } else { 0 }];
-        Overlap { samples: vec![0.0; BLOCK], shape: Shape::Sine, history }
+        let samples = vec![0.0; BLOCK];
+        Overlap { samples, shape: Shape::Sine, history, end: Vec::new(), rise: None }
+    }
+
+    /// The overlap after something else than a block. `rise` is the window of the next block, up to
+    /// where it is complete.
+    pub fn after(samples: Vec<f32>, rise: Vec<f32>) -> Self {
+        Overlap { samples, rise: Some(rise), ..Overlap::new(false) }
+    }
+
+    /// The end of the last block, for something else than a block after it. `fade` is the rising half
+    /// of a window around the center of the overlap.
+    pub fn with_fade(&self, fade: &[f32]) -> Vec<f32> {
+        const HALF: usize = BLOCK / 2;
+        let mut samples = self.samples.clone();
+        for (i, value) in self.end.iter().enumerate() {
+            samples[HALF - 1 - i] = -value;
+            samples[HALF + i] = -value;
+        }
+        let start = HALF - fade.len() / 2;
+        for (sample, factor) in samples[start..].iter_mut().zip(fade.iter().rev()) {
+            *sample *= factor;
+        }
+        samples[start + fade.len()..].fill(0.0);
+        samples
     }
 
     /// The shape at the end of the last block.
@@ -82,28 +111,35 @@ impl Filterbank {
         shape: Shape,
         overlap: &mut Overlap,
     ) -> Vec<f32> {
-        let short_in = &self.short_windows[overlap.shape as usize];
         let short_out = &self.short_windows[shape as usize];
         let mut samples = std::mem::take(&mut overlap.samples);
         let mut rest = vec![0.0; BLOCK];
+        let special_rise = overlap.rise.take();
+        overlap.end.clear();
 
         if sequence == Sequence::Short {
+            let first = match &special_rise {
+                Some(rise) => &rise[FLAT..FLAT + SHORT],
+                None => &self.short_windows[overlap.shape as usize],
+            };
             let (mut cosines, mut sums) = ([0.0; SHORT], [0.0; BLOCK + SHORT]);
             for (i, spectrum) in spectrum.chunks_exact(SHORT).enumerate() {
                 self.short.cosines(spectrum.try_into().unwrap(), &mut cosines);
                 let (rise, fall) = sums[i * SHORT..(i + 2) * SHORT].split_at_mut(SHORT);
-                add_rise(rise, &cosines, if i == 0 { short_in } else { short_out });
+                add_rise(rise, &cosines, if i == 0 { first } else { short_out });
                 add_fall(fall, &cosines, short_out);
             }
             let (now, later) = sums.split_at(BLOCK - FLAT);
             samples[FLAT..].iter_mut().zip(now).for_each(|(sample, sum)| *sample += sum);
             rest[..later.len()].copy_from_slice(later);
+            overlap.end.extend(&cosines[..SHORT / 2]);
         } else {
             let mut cosines = [0.0; BLOCK];
             self.long.cosines(spectrum, &mut cosines);
             let [rise, fall] = self.windows(sequence, overlap.shape, shape);
-            add_rise(&mut samples, &cosines, &rise);
+            add_rise(&mut samples, &cosines, special_rise.as_deref().unwrap_or(&rise));
             add_fall(&mut rest, &cosines, &fall);
+            overlap.end.extend(&cosines[..BLOCK / 2]);
         }
         if !overlap.history.is_empty() {
             overlap.history.copy_within(BLOCK.., 0);
@@ -214,7 +250,7 @@ fn add_fall(samples: &mut [f32], cosines: &[f32], window: &[f32]) {
     }
 }
 
-fn sine_window(size: usize) -> Vec<f32> {
+pub(crate) fn sine_window(size: usize) -> Vec<f32> {
     (0..size).map(|i| (PI / (2 * size) as f64 * (i as f64 + 0.5)).sin() as f32).collect()
 }
 
@@ -502,6 +538,8 @@ mod tests {
         check::<32, 16>();
         check::<64, 32>();
         check::<128, 64>();
+        check::<256, 128>();
+        check::<512, 256>();
         check::<1024, 512>();
     }
 

@@ -1,10 +1,11 @@
 //! Reads the data of one channel: an `fd_channel_stream`.
 
 use super::numbers::Sizes;
+use super::speech::{Correction, Speech, Tools};
 use crate::bits::BitReader;
 use crate::channel::{quarter_power, read_change, Arrangement, GroupBand};
 use crate::error::{DecodeError, Result};
-use crate::filterbank::{Overlap, Sequence, BLOCK, SHORT};
+use crate::filterbank::{Filterbank, Overlap, Sequence, Shape, BLOCK, SHORT};
 use crate::shaping::Shaping;
 use crate::tables::bands::Bands;
 
@@ -12,6 +13,8 @@ pub(crate) struct Channel {
     pub arrangement: Arrangement,
     pub shaping: Option<Shaping>,
     pub spectrum: Box<[f32; BLOCK]>,
+    /// For the border with speech before the block
+    correction: Option<Correction>,
 }
 
 /// What a channel keeps from one block to the next.
@@ -20,7 +23,11 @@ pub(crate) struct State {
     noise: u32,
     /// The form of the last block.
     pub sequence: Sequence,
-    pub overlap: Overlap,
+    overlap: Overlap,
+    /// Is there after the first block with speech.
+    speech: Option<Box<Speech>>,
+    /// Whether the last block had speech.
+    speaks: bool,
 }
 
 impl State {
@@ -31,7 +38,52 @@ impl State {
             noise: [0x3039, 0x10932][side],
             sequence: Sequence::Long,
             overlap: Overlap::new(false),
+            speech: None,
+            speaks: false,
         }
+    }
+
+    /// The shape at the end of the last block.
+    pub fn shape(&self) -> Shape {
+        self.overlap.shape()
+    }
+
+    /// Reads a block with speech and gives its samples.
+    pub fn read_speech(
+        &mut self,
+        bits: &mut BitReader,
+        tools: &Tools,
+        independent: bool,
+        rate: u32,
+    ) -> Result<Vec<f32>> {
+        let speech = match &mut self.speech {
+            Some(speech) => speech,
+            None => self.speech.insert(Box::new(Speech::new(rate)?)),
+        };
+        if !self.speaks {
+            let short = self.sequence == Sequence::Short;
+            speech.enter(&self.overlap.with_fade(tools.fade(short)), short);
+        }
+        self.speaks = true;
+        // The block after it goes on as after short windows.
+        self.sequence = Sequence::Short;
+        speech.decode(bits, tools, independent, &mut self.sizes, &mut self.noise)
+    }
+
+    /// Gives the samples of a block with music.
+    pub fn sound(&mut self, filterbank: &Filterbank, tools: &Tools, channel: &Channel) -> Vec<f32> {
+        let Arrangement { sequence, shape, .. } = channel.arrangement;
+        let short = sequence == Sequence::Short;
+        let mut speech = self.speech.as_mut().filter(|_| self.speaks);
+        self.speaks = false;
+        if let Some(speech) = &speech {
+            self.overlap = speech.leave(tools, short, channel.correction.as_ref());
+        }
+        let mut samples = filterbank.run(&channel.spectrum, sequence, shape, &mut self.overlap);
+        if let Some(speech) = &mut speech {
+            speech.finish(short, &mut samples);
+        }
+        samples
     }
 }
 
@@ -103,10 +155,10 @@ impl Channel {
         for numbers in numbers.chunks_exact_mut(window) {
             state.sizes.read(bits, arrangement.start(arrangement.bands), numbers)?;
         }
-        if bits.flag()? {
-            // They help to go from speech to music.
-            return Err(SPEECH);
-        }
+        let correction = match bits.flag()? {
+            true => Some(Correction::read(bits, arrangement.is_short())?),
+            false => None,
+        };
 
         let mut spectrum = Box::new([0.0; BLOCK]);
         for band in arrangement.group_bands() {
@@ -121,8 +173,12 @@ impl Channel {
                     *value = expand(number) * scale;
                 }
             }
-            if noise_level > 0 && has_noise(&arrangement, &band) {
-                let level = ((noise_level as f32 - 14.0) / 3.0).exp2() * scale;
+            if with_noise && has_noise(&arrangement, &band) {
+                // A level of 0 is silent, but the random numbers still go on.
+                let level = match noise_level {
+                    0 => 0.0,
+                    _ => ((noise_level as f32 - 14.0) / 3.0).exp2() * scale,
+                };
                 for value in band.ranges().flatten() {
                     if numbers[value] == 0 {
                         state.noise = state.noise.wrapping_mul(69069).wrapping_add(5);
@@ -133,11 +189,9 @@ impl Channel {
             }
         }
         state.sequence = arrangement.sequence;
-        Ok(Channel { arrangement, shaping, spectrum })
+        Ok(Channel { arrangement, shaping, spectrum, correction })
     }
 }
-
-pub(crate) const SPEECH: DecodeError = DecodeError::Unsupported("the speech part of xHE-AAC");
 
 /// The lowest bands never get noise.
 fn has_noise(arrangement: &Arrangement, band: &GroupBand) -> bool {

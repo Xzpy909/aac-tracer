@@ -183,10 +183,31 @@ fn band_at(frequency: u32, rate: u32) -> usize {
 }
 
 fn first_band(rate: u32, number: usize) -> usize {
-    let lowest =
-        band_at([3000, 4000, 5000][usize::from(rate >= 32000) + usize::from(rate >= 64000)], rate);
-    const RATES: [u32; 6] = [16000, 22050, 24000, 32000, 64000, 96000];
-    let row = RATES.iter().position(|&limit| rate <= limit).unwrap_or(RATES.len());
+    // Only xHE-AAC has rates in between. For them it is as with the closest one of these.
+    const RATES: [(u32, u32); 9] = [
+        (18783, 16000),
+        (23004, 22050),
+        (27713, 24000),
+        (35777, 32000),
+        (42000, 40000),
+        (46009, 44100),
+        (55426, 48000),
+        (75132, 64000),
+        (92017, 88200),
+    ];
+    let known = RATES.iter().find(|&&(limit, _)| rate < limit).map_or(rate, |&(_, known)| known);
+    let (frequency, row) = match known {
+        16000 => (3000, 0),
+        22050 => (3000, 1),
+        24000 => (3000, 2),
+        32000 => (4000, 3),
+        40000 => (4000, 4),
+        44100 | 48000 => (4000, 5),
+        64000 => (5000, 5),
+        88200 | 96000 => (5000, 6),
+        _ => (5000, 7),
+    };
+    let lowest = band_at(frequency, known);
     lowest.saturating_add_signed(START_OFFSETS[row][number] as isize)
 }
 
@@ -342,6 +363,16 @@ mod tests {
             [first_band(48000, 0), first_band(44100, 15), first_band(16000, 8)],
             [7, 32, 24]
         );
+    }
+
+    #[test]
+    fn start_at_unusual_rates() {
+        for (rate, closest) in [(29400, 32000), (38400, 40000), (51200, 48000), (17000, 16000)] {
+            for number in 0..16 {
+                assert_eq!(first_band(rate, number), first_band(closest, number));
+            }
+        }
+        assert_eq!(first_band(38400, 0), 12);
     }
 
     #[test]

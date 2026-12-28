@@ -19,6 +19,8 @@ const USAC: &[u8] = include_bytes!("data/usac.m4a");
 const USAC_HIGH: &[u8] = include_bytes!("data/usac-high.m4a");
 const USAC_CHANGE: &[u8] = include_bytes!("data/usac-change.m4a");
 const USAC_NOISE: &[u8] = include_bytes!("data/usac-noise.m4a");
+/// Both channels change between music and speech, each one at its own time.
+const USAC_SPEECH: &[u8] = include_bytes!("data/usac-speech.m4a");
 const SURROUND: &[u8] = include_bytes!("data/surround.m4a");
 
 fn decode_adts(file: &[u8]) -> Vec<Result<Vec<Frame>, DecodeError>> {
@@ -50,7 +52,7 @@ fn samples(file: &[u8]) -> Vec<i16> {
     frames.iter().flat_map(Frame::to_i16).collect()
 }
 
-/// The expected files were made with FFmpeg.
+/// Most of the expected files were made with FFmpeg.
 fn check(file: &[u8], expected: &[u8]) {
     check_after(0, file, expected);
 }
@@ -139,11 +141,18 @@ fn usac_with_new_settings() {
     assert_eq!(forms[4..], [(48000, 1); 7]);
 }
 
-/// FFmpeg makes other noise and another stereo image, so this file was made with this decoder. The
-/// noise was the same as in FFmpeg when it started from the same number.
+/// FFmpeg makes other noise and another stereo image, so the expected file was made with FDK AAC.
+/// It begins with another window shape, so the first block is not the same.
 #[test]
 fn usac_with_noise_and_turned_prediction() {
-    check(USAC_NOISE, include_bytes!("data/usac-noise.s16"));
+    check_after(2 * 1024, USAC_NOISE, include_bytes!("data/usac-noise.s16"));
+}
+
+/// FFmpeg has no speech part, and the samples of FDK AAC are less exact. So this file was made with
+/// this decoder. The difference to FDK AAC was at most 3 percent of the sound.
+#[test]
+fn usac_with_speech() {
+    check(USAC_SPEECH, include_bytes!("data/usac-speech.s16"));
 }
 
 #[test]
@@ -228,7 +237,7 @@ fn damaged_files_do_not_panic() {
 #[test]
 fn random_packets_do_not_panic() {
     let mut random = Random(2);
-    let files = [SURROUND, USAC, USAC_HIGH, USAC_CHANGE, USAC_NOISE];
+    let files = [SURROUND, USAC, USAC_HIGH, USAC_CHANGE, USAC_NOISE, USAC_SPEECH];
     let files = files.map(|file| mp4::read(file).unwrap());
     for i in 0..files.len() * rounds() {
         let (config, packets) = &files[i % files.len()];

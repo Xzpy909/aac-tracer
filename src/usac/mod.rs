@@ -1,11 +1,12 @@
 //! xHE-AAC, which is called USAC in the standard.
 //!
 //! It stores music like AAC does, with better coding for the numbers. For speech it has a second
-//! part that works in another way, and which is not supported yet.
+//! part that works in another way. Each channel can change between both from packet to packet.
 
 mod channel;
 mod config;
 mod numbers;
+mod speech;
 mod stereo;
 
 pub(crate) use config::{Tools, UsacConfig};
@@ -21,8 +22,9 @@ use crate::highs::sound::{Space, COLUMNS};
 use crate::highs::Highs;
 use crate::subbands::{Subbands, BANDS};
 use crate::tables::bands::{bands, Bands};
-use channel::{read_shaping, Channel, ShapingData, SPEECH};
+use channel::{read_shaping, Channel, ShapingData};
 use config::{read_long, Part};
+use speech::Tools as SpeechTools;
 use stereo::Stereo;
 
 /// Decodes the packets of an xHE-AAC stream.
@@ -33,6 +35,7 @@ pub(crate) struct Usac {
     elements: Vec<State>,
     /// Is there when the stream has high frequencies.
     highs: Option<(Subbands, Space)>,
+    speech: SpeechTools,
     /// Whether the last packet was good. If not, the next one has to be independent.
     ready: bool,
 }
@@ -57,6 +60,7 @@ impl Usac {
             bands: bands(rate_index(config.core_rate)),
             elements: Vec::new(),
             highs: config.doubled.then(|| (Subbands::new(), Space::new())),
+            speech: SpeechTools::new(),
             ready: false,
             config,
         };
@@ -148,12 +152,19 @@ impl Usac {
                 }
             };
             let (element, state) = elements.next().expect("the layout has all elements");
-            let reader = Reader { bands: self.bands, noise, independent };
+            let reader = Reader {
+                bands: self.bands,
+                filterbank,
+                speech: &self.speech,
+                rate: self.config.core_rate,
+                noise,
+                independent,
+            };
             let sound = match kind {
-                ElementKind::Pair => reader.read_pair(bits, filterbank, state)?.into(),
+                ElementKind::Pair => reader.read_pair(bits, state)?.into(),
                 _ => {
                     let low = kind == ElementKind::LowFrequency;
-                    vec![reader.read_single(bits, filterbank, low, state)?]
+                    vec![reader.read_single(bits, low, state)?]
                 }
             };
             let sound = match (&mut self.highs, &mut state.highs) {
@@ -227,13 +238,16 @@ fn add_highs(
 }
 
 /// How to read the channels of an element.
-struct Reader {
+struct Reader<'a> {
     bands: &'static Bands,
+    filterbank: &'a Filterbank,
+    speech: &'a SpeechTools,
+    rate: u32,
     noise: bool,
     independent: bool,
 }
 
-impl Reader {
+impl Reader<'_> {
     fn read_channel(
         &self,
         bits: &mut BitReader,
@@ -245,41 +259,45 @@ impl Reader {
     }
 
     /// Gives the samples of a single channel.
-    fn read_single(
+    fn read_single(&self, bits: &mut BitReader, low: bool, state: &mut State) -> Result<Vec<f32>> {
+        let state = &mut state.channels[0];
+        let speech = !low && bits.flag()?;
+        self.read_alone(bits, speech, !low, state)
+    }
+
+    /// Gives the samples of a channel that does not depend on another one.
+    fn read_alone(
         &self,
         bits: &mut BitReader,
-        filterbank: &Filterbank,
-        low: bool,
-        state: &mut State,
+        speech: bool,
+        can_shape: bool,
+        state: &mut channel::State,
     ) -> Result<Vec<f32>> {
-        let mut shaping = ShapingData::Missing;
-        if !low {
-            if bits.flag()? {
-                return Err(SPEECH);
-            }
-            if bits.flag()? {
-                shaping = ShapingData::Following;
-            }
+        if speech {
+            return state.read_speech(bits, self.speech, self.independent, self.rate);
         }
-        let state = &mut state.channels[0];
+        let shaping = match can_shape && bits.flag()? {
+            true => ShapingData::Following,
+            false => ShapingData::Missing,
+        };
         let mut channel = self.read_channel(bits, None, shaping, state)?;
         shape(&mut channel);
-        Ok(sound(filterbank, &channel, state))
+        Ok(state.sound(self.filterbank, self.speech, &channel))
     }
 
     /// Gives the samples of both channels of a pair.
-    fn read_pair(
-        &self,
-        bits: &mut BitReader,
-        filterbank: &Filterbank,
-        state: &mut State,
-    ) -> Result<[Vec<f32>; 2]> {
-        if bits.bits(2)? != 0 {
-            return Err(SPEECH);
-        }
+    fn read_pair(&self, bits: &mut BitReader, state: &mut State) -> Result<[Vec<f32>; 2]> {
+        let speech = [bits.flag()?, bits.flag()?];
         let [left_state, right_state] = &mut state.channels[..] else {
             unreachable!("a pair has two channels");
         };
+        if speech != [false; 2] {
+            state.stereo = stereo::State::new();
+            return Ok([
+                self.read_alone(bits, speech[0], true, left_state)?,
+                self.read_alone(bits, speech[1], true, right_state)?,
+            ]);
+        }
         let with_shaping = bits.flag()?;
         let mut arrangements = [None, None];
         // How the channels depend on each other, with an arrangement that has the bands of both
@@ -314,7 +332,7 @@ impl Reader {
                 shaping[usize::from(bits.flag()?)] = ShapingData::Following;
             }
         }
-        let before = left_state.overlap.shape();
+        let before = left_state.shape();
         let [left, right] = arrangements;
         let [left_shaping, right_shaping] = shaping;
         let mut left = self.read_channel(bits, left, left_shaping, left_state)?;
@@ -333,7 +351,10 @@ impl Reader {
             shape(&mut right);
         }
         state.stereo.keep(&left, &right);
-        Ok([sound(filterbank, &left, left_state), sound(filterbank, &right, right_state)])
+        Ok([
+            left_state.sound(self.filterbank, self.speech, &left),
+            right_state.sound(self.filterbank, self.speech, &right),
+        ])
     }
 }
 
@@ -341,9 +362,4 @@ fn shape(channel: &mut Channel) {
     if let Some(shaping) = &channel.shaping {
         shaping.apply(&mut channel.spectrum);
     }
-}
-
-fn sound(filterbank: &Filterbank, channel: &Channel, state: &mut channel::State) -> Vec<f32> {
-    let Arrangement { sequence, shape, .. } = channel.arrangement;
-    filterbank.run(&channel.spectrum, sequence, shape, &mut state.overlap)
 }
