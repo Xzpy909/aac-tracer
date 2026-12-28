@@ -8,6 +8,8 @@ pub(crate) const STEPS: usize = 16;
 
 /// The most envelopes there can be in a block.
 const ENVELOPES: usize = 5;
+/// The same for envelopes with the same length in xHE-AAC.
+const USAC_ENVELOPES: usize = 8;
 
 /// The parts of a block that have their own levels.
 #[derive(Clone)]
@@ -28,12 +30,12 @@ pub(crate) struct Grid {
 const WRONG: DecodeError = DecodeError::Invalid("the envelopes are wrong");
 
 impl Grid {
-    pub fn read(bits: &mut BitReader) -> Result<Self> {
+    pub fn read(bits: &mut BitReader, usac: bool) -> Result<Self> {
         let class = bits.bits(2)?;
         if class == 0 {
             // The envelopes have the same length.
             let count = 1 << bits.bits(2)?;
-            if count > ENVELOPES {
+            if count > if usac { USAC_ENVELOPES } else { ENVELOPES } {
                 return Err(WRONG);
             }
             let borders: Vec<usize> = (0..=count).map(|i| i * STEPS / count).collect();
@@ -114,7 +116,7 @@ mod tests {
         // Class 3, start 1, end 16 + 2, one border from the start (+4) and one from the end (-6),
         // pointer 2, and the resolutions 1, 0, 1
         let data = [0b1101_1001, 0b0101_1010, 0b1010_0000];
-        let grid = Grid::read(&mut BitReader::new(&data)).unwrap();
+        let grid = Grid::read(&mut BitReader::new(&data), false).unwrap();
         assert_eq!(grid.borders, [1, 5, 12, 18]);
         assert_eq!(grid.fine, [true, false, true]);
         assert_eq!((grid.attack, grid.noise_borders), (Some(2), vec![1, 12, 18]));
@@ -125,7 +127,8 @@ mod tests {
         for start in 0..=u16::MAX {
             let [a, b] = start.to_be_bytes();
             for rest in [0x00, 0x5a, 0xa5, 0xff] {
-                let Ok(grid) = Grid::read(&mut BitReader::new(&[a, b, rest, !rest, 0])) else {
+                let Ok(grid) = Grid::read(&mut BitReader::new(&[a, b, rest, !rest, 0]), true)
+                else {
                     continue;
                 };
                 assert_eq!(grid.borders.len(), grid.envelopes() + 1);

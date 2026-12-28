@@ -9,10 +9,11 @@ mod grid;
 pub(crate) mod sound;
 
 use crate::bits::BitReader;
-use crate::error::Result;
+use crate::error::{DecodeError, Result};
 use crate::subbands::{Column, Subbands};
+use crate::usac::Tools;
 use bands::{Bands, Header};
-use data::{read_sides, Previous, Side};
+use data::{read_sides, Previous, Side, UsacForm};
 use sound::{Channel, Space};
 
 /// The high frequencies of a single channel or a pair.
@@ -54,21 +55,13 @@ impl Highs {
             bits.skip(10)?;
         }
         if bits.flag()? {
-            let header = Header::read(bits)?;
-            if self.header.as_ref().map(|old| old.0) != Some(header) {
-                let restart = self.header.as_ref().map(|old| old.0.tuning) != Some(header.tuning);
-                self.header = None;
-                self.header = Some((header, Bands::new(&header, self.rate)?));
-                if restart {
-                    self.channels.iter_mut().for_each(Channel::restart);
-                }
-            }
+            self.change_header(Header::read(bits)?)?;
         }
         let Some((header, bands)) = &self.header else {
             return Ok(None);
         };
         let mut previous = self.previous.clone();
-        self.sides = read_sides(bits, header, bands, &mut previous[..channels])?;
+        self.sides = read_sides(bits, header, bands, &mut previous[..channels], None)?;
         self.previous = previous;
 
         const PARAMETRIC_STEREO: u32 = 2;
@@ -81,6 +74,51 @@ impl Highs {
             }
         }
         Ok(None)
+    }
+
+    /// Reads the data for a packet of xHE-AAC.
+    pub fn read_usac(
+        &mut self,
+        bits: &mut BitReader,
+        tools: &Tools,
+        independent: bool,
+    ) -> Result<()> {
+        self.clear();
+        let new_details = independent || bits.flag()?;
+        let new_header = independent || new_details && bits.flag()?;
+        let mut header = self.header.as_ref().map(|(header, _)| *header);
+        let mut details =
+            header.map(|header| (header.coarse, header.tuning.crossover, header.flat));
+        if new_details {
+            details = Some((bits.flag()?, bits.size(4)?, bits.flag()?));
+            if tools.predicted && bits.bits(2)? != 0 {
+                return Err(DecodeError::Unsupported("predicted levels of high frequencies"));
+            }
+        }
+        if new_header {
+            header = Some(if bits.flag()? { tools.header } else { Header::read_short(bits)? });
+        }
+        let (Some(mut header), Some((coarse, crossover, flat))) = (header, details) else {
+            return Err(DecodeError::Invalid("the high frequencies have no header"));
+        };
+        (header.coarse, header.tuning.crossover, header.flat) = (coarse, crossover, flat);
+        self.change_header(header)?;
+        let (header, bands) = self.header.as_ref().expect("the header was just set");
+        let form = UsacForm { independent, stretched: tools.stretched, shaped: tools.shaped };
+        self.sides = read_sides(bits, header, bands, &mut self.previous, Some(form))?;
+        Ok(())
+    }
+
+    fn change_header(&mut self, header: Header) -> Result<()> {
+        if self.header.as_ref().map(|old| old.0) != Some(header) {
+            let restart = self.header.as_ref().map(|old| old.0.tuning) != Some(header.tuning);
+            self.header = None;
+            self.header = Some((header, Bands::new(&header, self.rate)?));
+            if restart {
+                self.channels.iter_mut().for_each(Channel::restart);
+            }
+        }
+        Ok(())
     }
 
     /// Splits the samples of the core of a channel into the columns of `space`, and adds the high

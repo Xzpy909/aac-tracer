@@ -1,0 +1,349 @@
+//! xHE-AAC, which is called USAC in the standard.
+//!
+//! It stores music like AAC does, with better coding for the numbers. For speech it has a second
+//! part that works in another way, and which is not supported yet.
+
+mod channel;
+mod config;
+mod numbers;
+mod stereo;
+
+pub(crate) use config::{Tools, UsacConfig};
+
+use crate::bits::BitReader;
+use crate::channel::Arrangement;
+use crate::channels::{ElementKind, Speaker};
+use crate::config::rate_index;
+use crate::error::{DecodeError, Result};
+use crate::filterbank::Filterbank;
+use crate::frame::Frame;
+use crate::highs::sound::{Space, COLUMNS};
+use crate::highs::Highs;
+use crate::subbands::{Subbands, BANDS};
+use crate::tables::bands::{bands, Bands};
+use channel::{read_shaping, Channel, ShapingData, SPEECH};
+use config::{read_long, Part};
+use stereo::Stereo;
+
+/// Decodes the packets of an xHE-AAC stream.
+pub(crate) struct Usac {
+    config: UsacConfig,
+    bands: &'static Bands,
+    /// One for each element of the layout.
+    elements: Vec<State>,
+    /// Is there when the stream has high frequencies.
+    highs: Option<(Subbands, Space)>,
+    /// Whether the last packet was good. If not, the next one has to be independent.
+    ready: bool,
+}
+
+/// What an element keeps from one packet to the next.
+struct State {
+    channels: Vec<channel::State>,
+    stereo: stereo::State,
+    highs: Option<Highs>,
+}
+
+/// The packets before, which can be repeated in one from which the stream can start.
+struct Earlier {
+    /// The settings from here on. A stream can change them.
+    config: UsacConfig,
+    packets: Vec<Vec<u8>>,
+}
+
+impl Usac {
+    pub fn new(config: UsacConfig) -> Self {
+        let mut usac = Usac {
+            bands: bands(rate_index(config.core_rate)),
+            elements: Vec::new(),
+            highs: config.doubled.then(|| (Subbands::new(), Space::new())),
+            ready: false,
+            config,
+        };
+        usac.restart();
+        usac
+    }
+
+    /// Forgets everything about earlier packets.
+    fn restart(&mut self) {
+        let with_highs = self.highs.is_some();
+        let new = |channels: usize| State {
+            channels: (0..channels).map(channel::State::new).collect(),
+            stereo: stereo::State::new(),
+            highs: with_highs.then(|| Highs::new(channels, self.config.core_rate, BANDS)),
+        };
+        self.elements =
+            self.config.layout.elements.iter().map(|element| new(element.channels())).collect();
+        self.ready = false;
+    }
+
+    pub fn decode(&mut self, filterbank: &Filterbank, packet: &[u8]) -> Result<Frame> {
+        let earlier = self.read_earlier(packet);
+        if earlier.is_err() {
+            self.restart();
+        }
+        if let Some(earlier) = earlier? {
+            if earlier.config != self.config {
+                *self = Usac::new(earlier.config);
+            }
+            if !self.ready {
+                // Without them the sound would only fade in.
+                for packet in &earlier.packets {
+                    let _ = self.decode_alone(filterbank, packet);
+                }
+            }
+        }
+        self.decode_alone(filterbank, packet)
+    }
+
+    /// Reads the packets that are repeated in this one, if there are any.
+    fn read_earlier(&self, packet: &[u8]) -> Result<Option<Earlier>> {
+        let Some(&Part::Extension { earlier: true, usual_size, divided }) =
+            self.config.parts.first()
+        else {
+            return Ok(None);
+        };
+        let mut bits = BitReader::new(packet);
+        let independent = bits.flag()?;
+        let size = read_extension_size(&mut bits, usual_size, divided)?;
+        if !independent || size == 0 {
+            return Ok(None);
+        }
+        let size = read_long(&mut bits, [4, 4, 8])?;
+        let config = UsacConfig::read(&mut BitReader::new(&bits.bytes(size)?))?;
+        bits.skip(2)?; // whether to fade from the old settings to the new ones
+        let count = read_long(&mut bits, [2, 4, 0])?;
+        let packets = (0..count).map(|_| {
+            let size = read_long(&mut bits, [16, 16, 0])?;
+            bits.bytes(size)
+        });
+        Ok(Some(Earlier { config, packets: packets.collect::<Result<_>>()? }))
+    }
+
+    /// Decodes a packet without a look at the ones repeated in it.
+    fn decode_alone(&mut self, filterbank: &Filterbank, packet: &[u8]) -> Result<Frame> {
+        let result = self.decode_parts(filterbank, &mut BitReader::new(packet));
+        self.ready = result.is_ok();
+        if !self.ready {
+            self.restart();
+        }
+        result
+    }
+
+    fn decode_parts(&mut self, filterbank: &Filterbank, bits: &mut BitReader) -> Result<Frame> {
+        let independent = bits.flag()?;
+        if !independent && !self.ready {
+            return Err(DecodeError::Invalid("a packet needs the one before it, which is missing"));
+        }
+        let mut channels: Vec<(Speaker, Vec<f32>)> =
+            Vec::with_capacity(self.config.layout.channels());
+        let mut elements = self.config.layout.elements.iter().zip(&mut self.elements);
+        for part in &self.config.parts {
+            let (kind, noise, tools) = match *part {
+                Part::Channels { kind, noise, ref highs } => (kind, noise, highs.as_ref()),
+                Part::Extension { usual_size, divided, .. } => {
+                    let size = read_extension_size(bits, usual_size, divided)?;
+                    bits.skip(8 * size)?;
+                    continue;
+                }
+            };
+            let (element, state) = elements.next().expect("the layout has all elements");
+            let reader = Reader { bands: self.bands, noise, independent };
+            let sound = match kind {
+                ElementKind::Pair => reader.read_pair(bits, filterbank, state)?.into(),
+                _ => {
+                    let low = kind == ElementKind::LowFrequency;
+                    vec![reader.read_single(bits, filterbank, low, state)?]
+                }
+            };
+            let sound = match (&mut self.highs, &mut state.highs) {
+                (Some((filters, space)), Some(highs)) => {
+                    read_highs(bits, tools, independent, highs)?;
+                    let add = |(side, samples): (usize, Vec<f32>)| {
+                        add_highs(filters, space, highs, side, &samples)
+                    };
+                    sound.into_iter().enumerate().map(add).collect()
+                }
+                _ => {
+                    // The format has the loudest sample at 32768.
+                    let mut sound = sound;
+                    sound.iter_mut().flatten().for_each(|sample| *sample /= 32768.0);
+                    sound
+                }
+            };
+            channels.extend(element.speakers.into_iter().zip(sound));
+        }
+        channels.sort_by_key(|channel| channel.0);
+        let (speakers, channels) = channels.into_iter().unzip();
+        let ratio = if self.highs.is_some() { 2 } else { 1 };
+        Ok(Frame::new(self.config.core_rate * ratio, speakers, channels))
+    }
+}
+
+/// Reads how many bytes an extension has in this packet, up to where they start.
+fn read_extension_size(bits: &mut BitReader, usual_size: usize, divided: bool) -> Result<usize> {
+    if !bits.flag()? {
+        return Ok(0);
+    }
+    let mut size = usual_size;
+    if !bits.flag()? {
+        size = bits.size(8)?;
+        if size == 255 {
+            size = 253 + bits.size(16)?;
+        }
+    }
+    if size > 0 && divided {
+        bits.skip(2)?; // whether the data start and end here
+    }
+    Ok(size)
+}
+
+fn read_highs(
+    bits: &mut BitReader,
+    tools: Option<&Tools>,
+    independent: bool,
+    highs: &mut Highs,
+) -> Result<()> {
+    match tools {
+        Some(tools) => highs.read_usac(bits, tools, independent),
+        None => Ok(()), // the channel for low frequencies
+    }
+}
+
+/// Doubles the rate of the samples and adds the high frequencies. The result is from -1 to 1.
+fn add_highs(
+    filters: &Subbands,
+    space: &mut Space,
+    highs: &mut Highs,
+    side: usize,
+    samples: &[f32],
+) -> Vec<f32> {
+    highs.split(side, filters, samples, space);
+    let mut sound = vec![0.0; COLUMNS * BANDS];
+    for (column, samples) in space.columns.iter().zip(sound.chunks_exact_mut(BANDS)) {
+        highs.join(side, filters, column, samples);
+    }
+    sound
+}
+
+/// How to read the channels of an element.
+struct Reader {
+    bands: &'static Bands,
+    noise: bool,
+    independent: bool,
+}
+
+impl Reader {
+    fn read_channel(
+        &self,
+        bits: &mut BitReader,
+        shared: Option<Arrangement>,
+        shaping: ShapingData,
+        state: &mut channel::State,
+    ) -> Result<Channel> {
+        Channel::read(bits, self.bands, self.noise, self.independent, shared, shaping, state)
+    }
+
+    /// Gives the samples of a single channel.
+    fn read_single(
+        &self,
+        bits: &mut BitReader,
+        filterbank: &Filterbank,
+        low: bool,
+        state: &mut State,
+    ) -> Result<Vec<f32>> {
+        let mut shaping = ShapingData::Missing;
+        if !low {
+            if bits.flag()? {
+                return Err(SPEECH);
+            }
+            if bits.flag()? {
+                shaping = ShapingData::Following;
+            }
+        }
+        let state = &mut state.channels[0];
+        let mut channel = self.read_channel(bits, None, shaping, state)?;
+        shape(&mut channel);
+        Ok(sound(filterbank, &channel, state))
+    }
+
+    /// Gives the samples of both channels of a pair.
+    fn read_pair(
+        &self,
+        bits: &mut BitReader,
+        filterbank: &Filterbank,
+        state: &mut State,
+    ) -> Result<[Vec<f32>; 2]> {
+        if bits.bits(2)? != 0 {
+            return Err(SPEECH);
+        }
+        let [left_state, right_state] = &mut state.channels[..] else {
+            unreachable!("a pair has two channels");
+        };
+        let with_shaping = bits.flag()?;
+        let mut arrangements = [None, None];
+        // How the channels depend on each other, with an arrangement that has the bands of both
+        let mut stereo = None;
+        if bits.flag()? {
+            let left = Arrangement::read_usac(bits, self.bands, left_state.sequence)?;
+            let mut right = left.clone();
+            if !bits.flag()? {
+                right.read_count(bits)?;
+            }
+            let both = if left.bands > right.bands { left.clone() } else { right.clone() };
+            let how = Stereo::read(bits, &both, self.independent, &mut state.stereo)?;
+            stereo = Some((both, how));
+            arrangements = [Some(left), Some(right)];
+        } else {
+            state.stereo.forget_factors();
+        }
+
+        let mut shaping = [ShapingData::Missing, ShapingData::Missing];
+        let mut shape_last = false;
+        if with_shaping {
+            let same = stereo.is_some() && bits.flag()?;
+            shape_last = bits.flag()?;
+            if let (true, [Some(left), Some(right)]) = (same, &arrangements) {
+                // The filters are stored once, but each channel limits them to its own bands.
+                let mut again = bits.clone();
+                shaping[0] = ShapingData::Known(read_shaping(bits, left, self.bands)?);
+                shaping[1] = ShapingData::Known(read_shaping(&mut again, right, self.bands)?);
+            } else if bits.flag()? {
+                shaping = [ShapingData::Following, ShapingData::Following];
+            } else {
+                shaping[usize::from(bits.flag()?)] = ShapingData::Following;
+            }
+        }
+        let before = left_state.overlap.shape();
+        let [left, right] = arrangements;
+        let [left_shaping, right_shaping] = shaping;
+        let mut left = self.read_channel(bits, left, left_shaping, left_state)?;
+        let mut right = self.read_channel(bits, right, right_shaping, right_state)?;
+
+        if !shape_last {
+            shape(&mut left);
+            shape(&mut right);
+        }
+        if let Some((arrangement, stereo)) = stereo {
+            let (left, right) = (&mut left.spectrum, &mut right.spectrum);
+            stereo.apply(&arrangement, before, &state.stereo, left, right);
+        }
+        if shape_last {
+            shape(&mut left);
+            shape(&mut right);
+        }
+        state.stereo.keep(&left, &right);
+        Ok([sound(filterbank, &left, left_state), sound(filterbank, &right, right_state)])
+    }
+}
+
+fn shape(channel: &mut Channel) {
+    if let Some(shaping) = &channel.shaping {
+        shaping.apply(&mut channel.spectrum);
+    }
+}
+
+fn sound(filterbank: &Filterbank, channel: &Channel, state: &mut channel::State) -> Vec<f32> {
+    let Arrangement { sequence, shape, .. } = channel.arrangement;
+    filterbank.run(&channel.spectrum, sequence, shape, &mut state.overlap)
+}

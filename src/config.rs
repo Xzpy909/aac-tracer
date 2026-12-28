@@ -4,6 +4,7 @@ use crate::bits::BitReader;
 use crate::channels::Layout;
 use crate::error::{DecodeError, Result};
 use crate::prediction::Profile;
+use crate::usac::UsacConfig;
 
 /// The sample rates that have a number in the stream.
 pub(crate) const SAMPLE_RATES: [u32; 13] =
@@ -22,6 +23,8 @@ pub struct AudioConfig {
     /// Is not there when the packets describe the layout themselves.
     pub(crate) layout: Option<Layout>,
     pub(crate) highs: HighsConfig,
+    /// Is there for xHE-AAC. It has everything again, with more details.
+    pub(crate) usac: Option<UsacConfig>,
 }
 
 /// What the settings say about the high frequencies of HE-AAC.
@@ -43,6 +46,7 @@ const LC: u32 = 2;
 const LTP: u32 = 4;
 const SBR: u32 = 5;
 const PARAMETRIC_STEREO: u32 = 29;
+const USAC: u32 = 42;
 
 impl AudioConfig {
     /// Reads an `AudioSpecificConfig`: the `CodecPrivate` of Matroska, or the content of the
@@ -62,12 +66,23 @@ impl AudioConfig {
             };
             object_type = read_object_type(&mut bits)?;
         }
+        if object_type == USAC {
+            // These settings have everything again.
+            let usac = UsacConfig::read(&mut bits)?;
+            return Ok(AudioConfig {
+                profile: Profile::LowComplexity,
+                sample_rate: usac.core_rate,
+                rate_index: self::rate_index(usac.core_rate),
+                layout: Some(usac.layout.clone()),
+                highs: HighsConfig::Missing,
+                usac: Some(usac),
+            });
+        }
         let unsupported = match object_type {
             MAIN | LC | LTP => None,
             3 => Some("AAC SSR"),
             23 => Some("AAC LD"),
             39 => Some("AAC ELD"),
-            42 => Some("USAC"),
             _ => Some("this type of MPEG-4 audio"),
         };
         if let Some(what) = unsupported {
@@ -89,7 +104,7 @@ impl AudioConfig {
             highs = read_extension(&mut bits, sample_rate).unwrap_or(HighsConfig::Unknown);
         }
         let profile = profile(object_type, rate_index);
-        Ok(AudioConfig { profile, sample_rate, rate_index, layout, highs })
+        Ok(AudioConfig { profile, sample_rate, rate_index, layout, highs, usac: None })
     }
 
     /// The settings in the header of an ADTS packet.
@@ -109,6 +124,7 @@ impl AudioConfig {
             rate_index,
             layout,
             highs: HighsConfig::Unknown,
+            usac: None,
         })
     }
 }
@@ -156,7 +172,7 @@ fn read_sample_rate(bits: &mut BitReader) -> Result<(u32, usize)> {
 }
 
 /// The number of the closest rate that the format has bands for.
-fn rate_index(rate: u32) -> usize {
+pub(crate) fn rate_index(rate: u32) -> usize {
     const LOWEST: [u32; 11] =
         [92017, 75132, 55426, 46009, 37566, 27713, 23004, 18783, 13856, 11502, 9391];
     LOWEST.iter().position(|&lowest| rate >= lowest).unwrap_or(LOWEST.len())

@@ -44,6 +44,7 @@ mod shaping;
 mod stereo;
 mod subbands;
 mod tables;
+mod usac;
 
 pub use adts::{AdtsPacket, AdtsReader};
 pub use channels::Speaker;

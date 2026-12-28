@@ -100,9 +100,31 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// A number of `count` bits, at most 32. After the end of the data it goes on with zeros. Only
+    /// [`distance`](Self::distance) can be used after that.
+    #[inline]
+    pub fn bits_or_zeros(&mut self, count: u32) -> u32 {
+        let next = self.ahead();
+        self.position += count as usize;
+        (next >> 1 >> (63 - count)) as u32
+    }
+
+    /// How many bits this is ahead of `earlier`, which reads the same data.
+    pub fn distance(&self, earlier: &Self) -> usize {
+        self.position - earlier.position
+    }
+
     #[inline]
     pub fn skip(&mut self, bits: usize) -> Result<()> {
         self.advance(bits)
+    }
+
+    /// Reads whole bytes, which do not have to start at a byte boundary.
+    pub fn bytes(&mut self, count: usize) -> Result<Vec<u8>> {
+        if count > self.remaining() / 8 {
+            return Err(TOO_SHORT);
+        }
+        (0..count).map(|_| Ok(self.bits(8)? as u8)).collect()
     }
 
     /// How many bits are left.

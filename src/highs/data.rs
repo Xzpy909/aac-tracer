@@ -3,7 +3,7 @@
 use super::bands::{Bands, Header, NOISE_BANDS};
 use super::grid::Grid;
 use crate::bits::BitReader;
-use crate::error::Result;
+use crate::error::{DecodeError, Result};
 use crate::subbands::BANDS;
 use crate::tables::trees::{self, Tree};
 
@@ -51,27 +51,50 @@ struct Directions {
 /// The balance of a pair is stored with an offset, so that it is never below 0.
 const CENTER: i32 = 12;
 
+/// What is different in xHE-AAC.
+#[derive(Clone, Copy)]
+pub(crate) struct UsacForm {
+    /// The packet does not depend on the ones before.
+    pub independent: bool,
+    /// There is a flag for how the high frequencies are made.
+    pub stretched: bool,
+    /// There is a flag for each envelope that says if it is shaped in time.
+    pub shaped: bool,
+}
+
 /// Reads the data of a single channel, or of a pair if `previous` has two.
 pub(crate) fn read_sides(
     bits: &mut BitReader,
     header: &Header,
     bands: &Bands,
     previous: &mut [Previous],
+    usac: Option<UsacForm>,
 ) -> Result<Vec<Side>> {
     let pair = previous.len() == 2;
-    if bits.flag()? {
+    if usac.is_none() && bits.flag()? {
         bits.skip(4 * previous.len())?;
     }
     let shared = pair && bits.flag()?;
-    let mut grids = vec![Grid::read(bits)?];
+    if usac.is_some_and(|usac| usac.stretched) {
+        for _ in 0..if pair && !shared { 2 } else { 1 } {
+            if !bits.flag()? {
+                return Err(DecodeError::Unsupported("harmonic high frequencies"));
+            }
+        }
+    }
+    let mut grids = vec![Grid::read(bits, usac.is_some())?];
     if shared {
         grids.push(grids[0].clone());
     } else if pair {
-        grids.push(Grid::read(bits)?);
+        grids.push(Grid::read(bits, usac.is_some())?);
     }
     let mut directions = Vec::new();
     for grid in &grids {
-        let mut read = |count| (0..count).map(|_| bits.flag()).collect::<Result<Vec<_>>>();
+        // Without the packets before, the first ones cannot be relative to them.
+        let from_time = usac.is_none_or(|usac| !usac.independent);
+        let mut read = |count| {
+            (0..count).map(|i| Ok((i > 0 || from_time) && bits.flag()?)).collect::<Result<Vec<_>>>()
+        };
         let levels = read(grid.envelopes())?;
         directions.push(Directions { levels, noise: read(grid.noise_borders.len() - 1)? });
     }
@@ -106,16 +129,13 @@ pub(crate) fn read_sides(
             numbers[i].noise =
                 read_noise(bits, bands.noise.len() - 1, balance, directions, &mut previous.noise)?;
         } else {
-            let coarse = numbers[i].coarse;
-            numbers[i].levels = read_levels(
-                bits,
-                &grids[i],
-                bands,
-                coarse,
+            let form = LevelForm {
+                coarse: numbers[i].coarse,
                 balance,
-                directions,
-                &mut previous.levels,
-            )?;
+                shaped: usac.is_some_and(|usac| usac.shaped),
+            };
+            numbers[i].levels =
+                read_levels(bits, &grids[i], bands, form, directions, &mut previous.levels)?;
         }
     }
 
@@ -142,15 +162,24 @@ pub(crate) fn read_sides(
         .collect())
 }
 
+/// How the levels of a channel are stored.
+struct LevelForm {
+    coarse: bool,
+    /// They are the balance of a pair.
+    balance: bool,
+    /// There is a flag after each envelope that says if it is shaped in time.
+    shaped: bool,
+}
+
 fn read_levels(
     bits: &mut BitReader,
     grid: &Grid,
     bands: &Bands,
-    coarse: bool,
-    balance: bool,
+    form: LevelForm,
     directions: &Directions,
     previous: &mut [i32; BANDS],
 ) -> Result<Vec<Vec<i32>>> {
+    let LevelForm { coarse, balance, shaped } = form;
     let (in_time, in_frequency): (&Tree, &Tree) = match (balance, coarse) {
         (false, false) => (trees::LEVEL_TIME, trees::LEVEL_FREQUENCY),
         (false, true) => (trees::COARSE_LEVEL_TIME, trees::COARSE_LEVEL_FREQUENCY),
@@ -175,12 +204,15 @@ fn read_levels(
                 }
             };
             // Only damaged data can have more.
-            let level = level.clamp(0, 127);
+            let level = level.clamp(0, if coarse { 63 } else { 127 });
             levels.push(level);
             while bands.fine[position] < band[1] {
                 previous[position] = level;
                 position += 1;
             }
+        }
+        if shaped && bits.flag()? {
+            return Err(DecodeError::Unsupported("high frequencies that are shaped in time"));
         }
         envelopes.push(levels);
     }
