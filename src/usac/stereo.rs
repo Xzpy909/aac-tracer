@@ -4,7 +4,7 @@ use super::channel::Channel;
 use crate::bits::BitReader;
 use crate::channel::{read_change, Arrangement};
 use crate::error::Result;
-use crate::filterbank::{Sequence, Shape, BLOCK, SHORT};
+use crate::filterbank::{Sequence, Shape, BLOCK};
 use crate::tables::usac::{SINES, SINES_BEFORE};
 
 /// How left and right are stored, for all bands of a pair.
@@ -171,16 +171,18 @@ impl Prediction {
                 }
             }
             let short = arrangement.is_short();
-            let window = if short { SHORT } else { BLOCK };
+            let window = arrangement.window();
+            let block = if short { 8 * window } else { window };
             let mut last = None;
             if self.from_before && state.short == short {
-                let [a, b] = [&state.spectra[0], &state.spectra[1]].map(|s| &s[BLOCK - window..]);
+                let [a, b] =
+                    [&state.spectra[0], &state.spectra[1]].map(|s| &s[block - window..block]);
                 last = Some(a.iter().zip(b).map(|(a, b)| (a + sign * b) / 2.0).collect::<Vec<_>>());
             }
             let mut last = last.as_deref();
             let Arrangement { sequence, shape, .. } = *arrangement;
             let mut start = before;
-            for (first, turned) in first.chunks(window).zip(turned.chunks_mut(window)) {
+            for (first, turned) in first[..block].chunks(window).zip(turned.chunks_mut(window)) {
                 turn(first, last, sequence, [start, shape], turned);
                 last = Some(first);
                 start = shape;

@@ -7,8 +7,7 @@
 use super::bands::Bands;
 use super::sound::{Form, BACK};
 use crate::filterbank::{Complex, Values};
-use crate::subbands::{Column, LowColumn, BANDS};
-use crate::tables::subbands::WINDOW;
+use crate::subbands::{window, Column, LowColumn, BANDS};
 use std::f64::consts::PI;
 use std::ops::Range;
 
@@ -57,7 +56,7 @@ impl Harmonics {
     /// of the block before.
     pub fn run(&mut self, low: &[LowColumn], bands: &Bands, pitch: usize) -> &[Column] {
         if self.filters.is_none() {
-            self.filters = Some(Filters::new(bands, self.form.low_bands()));
+            self.filters = Some(Filters::new(bands, self.form.low_bands));
             self.output = vec![Column::ZERO; low.len() + 2 * BEFORE];
             let history = std::mem::take(&mut self.history);
             for low in history.chunks_exact(low.len()) {
@@ -237,18 +236,6 @@ impl Filters {
         // The last block of samples lacks one, which the next column has.
         self.rest = sound[sound.len() - size..].to_vec();
     }
-}
-
-/// The window of the band filters for another number of bands, with its signs.
-fn window(size: usize) -> Vec<f32> {
-    let value = |i: usize| f64::from(WINDOW[i.min(640 - i)]);
-    let values = (0..PARTS * size).map(|n| {
-        let place = (n * BANDS) as f64 / size as f64;
-        let part = place.fract();
-        let mean = value(place as usize) * (1.0 - part) + value(place as usize + 1) * part;
-        (if n / (2 * size) % 2 == 0 { mean } else { -mean }) as f32
-    });
-    values.collect()
 }
 
 /// Adds the harmonics with one number for a range of the subbands.
@@ -460,17 +447,17 @@ mod tests {
     /// The strongest frequency in each range that the harmonics of a tone have, in thousandths of the
     /// core's sample rate.
     fn strongest(tone: f64, ranges: [Range<u32>; 3]) -> [u32; 3] {
-        let form = Form { per_step: 2, stretched: true };
+        let form = Form { low_bands: 32, per_step: 2, stretched: true };
         // From number 5 to number 9, with narrow bands
         let mut bits = BitReader::new(&[0b0101_1001, 0b1001_1100]);
         let header = Header::read_short(&mut bits).unwrap();
-        let bands = Bands::new(&header, 44100, form.low_bands()).unwrap();
-        let filters = Subbands::new();
+        let bands = Bands::new(&header, 44100, form.low_bands).unwrap();
+        let filters = Subbands::new(form.low_bands);
         let input: Vec<f32> = (0..8 * 1024 + START)
             .map(|i| (i as f64 * tone * 2.0 * PI).sin() as f32 * 1000.0)
             .collect();
         let mut low = vec![LowColumn::ZERO; 8 * 32];
-        filters.split(&input, 32, &mut low);
+        filters.split(&input, &mut low);
         let mut harmonics = Harmonics::new(form);
         let mut after = JoinHistory::new(BANDS);
         let mut output = Vec::new();

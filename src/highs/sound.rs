@@ -5,12 +5,12 @@ use super::data::Side;
 use super::grid::STEPS;
 use super::harmonic::{Harmonics, LATE};
 use super::predicted::Predictor;
-use crate::filterbank::{Complex, Values, BLOCK};
-use crate::subbands::{Column, JoinHistory, LowColumn, Subbands, BANDS, BEFORE};
+use crate::filterbank::{Complex, Values};
+use crate::subbands::{Column, JoinHistory, LowColumn, Subbands, BANDS, BEFORE, LOW_BANDS};
 use crate::tables::subbands::NOISE;
 use std::ops::Range;
 
-/// Samples of each subband in a block of 1024 samples, if the output has twice the rate.
+/// Samples of each subband in a block, if the output has less than four times the rate.
 pub(crate) const COLUMNS: usize = 2 * STEPS;
 /// How far such a block can go on in the next one, in samples of a subband.
 pub(crate) const EXTRA: usize = 6;
@@ -20,8 +20,9 @@ pub(super) const BACK: usize = 2;
 /// How the blocks of the core are divided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Form {
-    /// How many samples of each subband there are in a time step. It is also how many times higher
-    /// the rate of the output is: 2 or 4.
+    /// Subbands of the core. The output has 64 of them, so its rate is higher.
+    pub low_bands: usize,
+    /// How many samples of each subband there are in a time step.
     pub per_step: usize,
     /// Whether the high frequencies can be harmonics of the low ones. The low frequencies are then
     /// late by a block, because that takes time.
@@ -30,12 +31,7 @@ pub(crate) struct Form {
 
 impl Form {
     /// The usual one: the output has twice the rate.
-    pub const DOUBLE: Self = Form { per_step: 2, stretched: false };
-
-    /// Subbands of the core.
-    pub fn low_bands(self) -> usize {
-        BANDS / self.per_step
-    }
+    pub const DOUBLE: Self = Form { low_bands: LOW_BANDS, per_step: 2, stretched: false };
 
     /// Samples of each subband in a block.
     pub fn columns(self) -> usize {
@@ -162,7 +158,7 @@ impl Channel {
             join_history: JoinHistory::new(output_bands),
             low: vec![LowColumn::ZERO; form.before()],
             high: vec![Column::ZERO; form.extra()],
-            low_end: form.low_bands(),
+            low_end: form.low_bands,
             whitening: [0; NOISE_BANDS],
             filter: [0.0; NOISE_BANDS],
             tones: [false; BANDS],
@@ -196,15 +192,15 @@ impl Channel {
 
     /// Splits the samples of a block into subbands.
     pub fn split(&mut self, filters: &Subbands, samples: &[f32], columns: &mut [LowColumn]) {
-        let mut all = vec![0.0; BEFORE + BLOCK];
+        let mut all = vec![0.0; BEFORE + samples.len()];
         all[..BEFORE].copy_from_slice(&self.samples);
         // The filters square the samples, so those of damaged files must not be too large.
         const LOUDEST: f32 = 1e6;
         for (all, sample) in all[BEFORE..].iter_mut().zip(samples) {
             *all = sample.clamp(-LOUDEST, LOUDEST);
         }
-        self.samples.copy_from_slice(&all[BLOCK..]);
-        filters.split(&all, self.form.low_bands(), columns);
+        self.samples.copy_from_slice(&all[samples.len()..]);
+        filters.split(&all, columns);
     }
 
     /// Makes the columns of `space` from the new low subbands there, and adds the high
@@ -216,7 +212,7 @@ impl Channel {
 
         space.columns[..extra].copy_from_slice(&self.high);
         space.columns[extra..].fill(Column::ZERO);
-        let (mut start, mut low_end) = (0, self.form.low_bands());
+        let (mut start, mut low_end) = (0, self.form.low_bands);
         if let Some((side, header, bands)) = side {
             self.copy(side, header, bands, space);
             self.adjust(side, header, bands, space);

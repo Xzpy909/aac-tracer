@@ -225,10 +225,10 @@ impl Filter {
         self.0.iter().zip(before.iter().rev()).map(|(weight, sample)| weight * sample).sum()
     }
 
-    /// How loud the filter makes `COUNT` parts of the spectrum.
-    pub fn response<const COUNT: usize>(&self) -> [f32; COUNT] {
-        std::array::from_fn(|i| {
-            let (sin, cos) = (PI * (i as f64 + 0.5) / COUNT as f64).sin_cos();
+    /// How loud the filter makes `count` parts of the spectrum.
+    pub fn response(&self, count: usize) -> Vec<f32> {
+        let size = |i: usize| {
+            let (sin, cos) = (PI * (i as f64 + 0.5) / count as f64).sin_cos();
             let (mut re, mut im) = (0.0, 0.0);
             for &weight in self.0.iter().rev() {
                 let sum = re + f64::from(weight);
@@ -236,7 +236,8 @@ impl Filter {
             }
             re += 1.0;
             (1.0 / (re.hypot(im) + 1e-7)) as f32
-        })
+        };
+        (0..count).map(size).collect()
     }
 }
 
@@ -270,7 +271,7 @@ mod tests {
         let mut sound = vec![0.0; 1000];
         sound[ORDER] = 1.0;
         filter.run(&mut sound);
-        for (i, size) in filter.response::<64>().into_iter().enumerate() {
+        for (i, size) in filter.response(64).into_iter().enumerate() {
             let angle = PI * (i as f64 + 0.5) / 64.0;
             let (mut re, mut im) = (0.0, 0.0);
             for (n, &sample) in sound.iter().enumerate() {

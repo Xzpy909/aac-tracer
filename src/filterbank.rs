@@ -3,14 +3,11 @@
 use std::borrow::Cow;
 use std::f64::consts::PI;
 
-/// Samples per channel in a block.
+/// The most samples per channel in a block. Only some kinds of xHE-AAC have less.
 pub(crate) const BLOCK: usize = 1024;
-/// Samples per channel in one of the eight short parts of a block.
-pub(crate) const SHORT: usize = BLOCK / 8;
-/// Where the short fade is in a half that is made for the change to short windows.
-const FLAT: usize = (BLOCK - SHORT) / 2;
 
-/// How the 2048 samples that come from a block fade in and out. Neighbors overlap by half.
+/// How the samples that come from a block fade in and out. There are twice as many as in a block, and
+/// neighbors overlap by half.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Sequence {
     #[default]
@@ -34,8 +31,12 @@ pub(crate) enum Shape {
 }
 
 pub(crate) struct Filterbank {
-    long: Transform<BLOCK, { BLOCK / 2 }>,
-    short: Transform<SHORT, { SHORT / 2 }>,
+    /// Samples per channel in a block.
+    block: usize,
+    /// Samples per channel in one of the eight short parts of a block.
+    part: usize,
+    long: Box<dyn Cosines>,
+    short: Box<dyn Cosines>,
     /// The rising halves of the windows, first for sine and then for Kaiser.
     long_windows: [Vec<f32>; 2],
     short_windows: [Vec<f32>; 2],
@@ -57,28 +58,28 @@ pub(crate) struct Overlap {
 
 impl Overlap {
     /// The state before the first block. With `history` it can predict.
-    pub fn new(history: bool) -> Self {
-        let history = vec![0.0; if history { 2 * BLOCK } else { 0 }];
-        let samples = vec![0.0; BLOCK];
+    pub fn new(block: usize, history: bool) -> Self {
+        let history = vec![0.0; if history { 2 * block } else { 0 }];
+        let samples = vec![0.0; block];
         Overlap { samples, shape: Shape::Sine, history, end: Vec::new(), rise: None }
     }
 
     /// The overlap after something else than a block. `rise` is the window of the next block, up to
     /// where it is complete.
     pub fn after(samples: Vec<f32>, rise: Vec<f32>) -> Self {
-        Overlap { samples, rise: Some(rise), ..Overlap::new(false) }
+        Overlap { samples, rise: Some(rise), ..Overlap::new(0, false) }
     }
 
     /// The end of the last block, for something else than a block after it. `fade` is the rising half
     /// of a window around the center of the overlap.
     pub fn with_fade(&self, fade: &[f32]) -> Vec<f32> {
-        const HALF: usize = BLOCK / 2;
+        let half = self.samples.len() / 2;
         let mut samples = self.samples.clone();
         for (i, value) in self.end.iter().enumerate() {
-            samples[HALF - 1 - i] = -value;
-            samples[HALF + i] = -value;
+            samples[half - 1 - i] = -value;
+            samples[half + i] = -value;
         }
-        let start = HALF - fade.len() / 2;
+        let start = half - fade.len() / 2;
         for (sample, factor) in samples[start..].iter_mut().zip(fade.iter().rev()) {
             *sample *= factor;
         }
@@ -93,13 +94,22 @@ impl Overlap {
 }
 
 impl Filterbank {
-    pub fn new() -> Self {
+    /// For blocks with so many samples.
+    pub fn new(block: usize) -> Self {
+        let part = block / 8;
         Filterbank {
-            long: Transform::new(),
-            short: Transform::new(),
-            long_windows: [sine_window(BLOCK), kaiser_window(BLOCK, 4.0)],
-            short_windows: [sine_window(SHORT), kaiser_window(SHORT, 6.0)],
+            block,
+            part,
+            long: cosine_transform(block),
+            short: cosine_transform(part),
+            long_windows: [sine_window(block), kaiser_window(block, 4.0)],
+            short_windows: [sine_window(part), kaiser_window(part, 6.0)],
         }
+    }
+
+    /// Where the short fade is in a half that is made for the change to short windows.
+    fn flat(&self) -> usize {
+        (self.block - self.part) / 2
     }
 
     /// Gives the samples of a block. With short windows, `spectrum` has one spectrum after the
@@ -111,41 +121,44 @@ impl Filterbank {
         shape: Shape,
         overlap: &mut Overlap,
     ) -> Vec<f32> {
+        let (block, part, flat) = (self.block, self.part, self.flat());
+        let spectrum = &spectrum[..block];
         let short_out = &self.short_windows[shape as usize];
         let mut samples = std::mem::take(&mut overlap.samples);
-        let mut rest = vec![0.0; BLOCK];
+        let mut rest = vec![0.0; block];
         let special_rise = overlap.rise.take();
         overlap.end.clear();
 
         if sequence == Sequence::Short {
             let first = match &special_rise {
-                Some(rise) => &rise[FLAT..FLAT + SHORT],
+                Some(rise) => &rise[flat..flat + part],
                 None => &self.short_windows[overlap.shape as usize],
             };
-            let (mut cosines, mut sums) = ([0.0; SHORT], [0.0; BLOCK + SHORT]);
-            for (i, spectrum) in spectrum.chunks_exact(SHORT).enumerate() {
-                self.short.cosines(spectrum.try_into().unwrap(), &mut cosines);
-                let (rise, fall) = sums[i * SHORT..(i + 2) * SHORT].split_at_mut(SHORT);
+            let (mut cosines, mut sums) = (vec![0.0; part], vec![0.0; block + part]);
+            for (i, spectrum) in spectrum.chunks_exact(part).enumerate() {
+                self.short.run(spectrum, &mut cosines);
+                let (rise, fall) = sums[i * part..(i + 2) * part].split_at_mut(part);
                 add_rise(rise, &cosines, if i == 0 { first } else { short_out });
                 add_fall(fall, &cosines, short_out);
             }
-            let (now, later) = sums.split_at(BLOCK - FLAT);
-            samples[FLAT..].iter_mut().zip(now).for_each(|(sample, sum)| *sample += sum);
+            let (now, later) = sums.split_at(block - flat);
+            samples[flat..].iter_mut().zip(now).for_each(|(sample, sum)| *sample += sum);
             rest[..later.len()].copy_from_slice(later);
-            overlap.end.extend(&cosines[..SHORT / 2]);
+            overlap.end.extend(&cosines[..part / 2]);
         } else {
             let mut cosines = [0.0; BLOCK];
-            self.long.cosines(spectrum, &mut cosines);
+            let cosines = &mut cosines[..block];
+            self.long.run(spectrum, cosines);
             let [rise, fall] = self.windows(sequence, overlap.shape, shape);
-            add_rise(&mut samples, &cosines, special_rise.as_deref().unwrap_or(&rise));
-            add_fall(&mut rest, &cosines, &fall);
-            overlap.end.extend(&cosines[..BLOCK / 2]);
+            add_rise(&mut samples, cosines, special_rise.as_deref().unwrap_or(&rise));
+            add_fall(&mut rest, cosines, &fall);
+            overlap.end.extend(&cosines[..block / 2]);
         }
         if !overlap.history.is_empty() {
-            overlap.history.copy_within(BLOCK.., 0);
+            overlap.history.copy_within(block.., 0);
             // Predictions that go on for long in damaged files must not grow without end.
             const LOUDEST: f32 = 1e6;
-            for (kept, sample) in overlap.history[BLOCK..].iter_mut().zip(&samples) {
+            for (kept, sample) in overlap.history[block..].iter_mut().zip(&samples) {
                 *kept = sample.clamp(-LOUDEST, LOUDEST);
             }
         }
@@ -161,9 +174,10 @@ impl Filterbank {
                 return Cow::Borrowed(&self.long_windows[shape as usize][..]);
             }
             // Next to a short window, the block is silent first and then has a short fade.
-            let mut window = vec![1.0; BLOCK];
-            window[..FLAT].fill(0.0);
-            window[FLAT..FLAT + SHORT].copy_from_slice(&self.short_windows[shape as usize]);
+            let flat = self.flat();
+            let mut window = vec![1.0; self.block];
+            window[..flat].fill(0.0);
+            window[flat..flat + self.part].copy_from_slice(&self.short_windows[shape as usize]);
             Cow::Owned(window)
         };
         let both = sequence == Sequence::StopStart;
@@ -184,13 +198,13 @@ impl Filterbank {
         overlap: &Overlap,
     ) -> [f32; BLOCK] {
         // The start of the next block is known in part. After that there is silence.
-        let mut sound = vec![0.0; 2 * BLOCK];
-        let known = overlap.history.iter().chain(&overlap.samples).skip(2 * BLOCK - lag);
+        let mut sound = vec![0.0; 2 * self.block];
+        let known = overlap.history.iter().chain(&overlap.samples).skip(2 * self.block - lag);
         sound.iter_mut().zip(known).for_each(|(sample, known)| *sample = known * factor);
         self.spectrum(&mut sound, sequence, overlap.shape, shape)
     }
 
-    /// The opposite of `run`: gives the spectrum of 2048 samples.
+    /// The opposite of `run`: gives the spectrum of twice as many samples as in a block.
     fn spectrum(
         &self,
         sound: &mut [f32],
@@ -199,22 +213,23 @@ impl Filterbank {
         after: Shape,
     ) -> [f32; BLOCK] {
         let [rise, fall] = self.windows(sequence, before, after);
-        let (first, second) = sound.split_at_mut(BLOCK);
+        let (first, second) = sound.split_at_mut(self.block);
         first.iter_mut().zip(&*rise).for_each(|(sample, factor)| *sample *= factor);
         second.iter_mut().zip(fall.iter().rev()).for_each(|(sample, factor)| *sample *= factor);
         // The symmetries of the cosines fold the samples to half of their number.
-        const HALF: usize = BLOCK / 2;
-        let folded = std::array::from_fn(|i| {
-            if i < HALF {
-                -second[HALF - 1 - i] - second[HALF + i]
+        let (block, half) = (self.block, self.block / 2);
+        let fold = |i: usize| {
+            if i < half {
+                -second[half - 1 - i] - second[half + i]
             } else {
-                first[i - HALF] - first[BLOCK + HALF - 1 - i]
+                first[i - half] - first[block + half - 1 - i]
             }
-        });
+        };
+        let folded: Vec<f32> = (0..block).map(fold).collect();
         let mut spectrum = [0.0; BLOCK];
-        self.long.cosines(&folded, &mut spectrum);
+        self.long.run(&folded, &mut spectrum[..block]);
         // That transform divides by the size. The format has a factor of 2 here instead.
-        spectrum.map(|value| value * (2 * BLOCK) as f32)
+        spectrum.map(|value| value * (2 * block) as f32)
     }
 }
 
@@ -406,7 +421,70 @@ fn butterfly([a, b, c, d]: [Points; 4]) -> [Points; 4] {
     ]
 }
 
-/// Cosine transforms of type 4 with `SIZE` values. `HALF` is half of that.
+/// Cosine transforms of type 4.
+pub(crate) trait Cosines: Send + Sync {
+    /// Transforms the input and divides it by its size.
+    fn run(&self, input: &[f32], output: &mut [f32]);
+}
+
+/// The cosine transforms with so many values.
+pub(crate) fn cosine_transform(size: usize) -> Box<dyn Cosines> {
+    match size {
+        32 => Box::new(Transform::<32, 16>::new()),
+        64 => Box::new(Transform::<64, 32>::new()),
+        96 => Box::new(Transform::<96, 48>::new()),
+        128 => Box::new(Transform::<128, 64>::new()),
+        192 => Box::new(Transform::<192, 96>::new()),
+        256 => Box::new(Transform::<256, 128>::new()),
+        384 => Box::new(Transform::<384, 192>::new()),
+        512 => Box::new(Transform::<512, 256>::new()),
+        768 => Box::new(Transform::<768, 384>::new()),
+        1024 => Box::new(Transform::<1024, 512>::new()),
+        _ => Box::new(Direct::new(size)),
+    }
+}
+
+/// Small transforms, without any shortcuts.
+struct Direct {
+    /// All cosines, one list for each value of the output.
+    cosines: Vec<f32>,
+}
+
+impl Direct {
+    fn new(size: usize) -> Self {
+        let step = PI / size as f64;
+        let cosine = |n: usize, k: usize| (step * (n as f64 + 0.5) * (k as f64 + 0.5)).cos();
+        let cosines = (0..size)
+            .flat_map(|n| (0..size).map(move |k| (cosine(n, k) / size as f64) as f32))
+            .collect();
+        Direct { cosines }
+    }
+}
+
+impl Cosines for Direct {
+    fn run(&self, input: &[f32], output: &mut [f32]) {
+        for (value, cosines) in output.iter_mut().zip(self.cosines.chunks_exact(input.len())) {
+            *value = cosines.iter().zip(input).map(|(a, b)| a * b).sum();
+        }
+    }
+}
+
+/// A Fourier transform of three points, for four of them at once. The results are not turned yet.
+#[inline(always)]
+fn triangle([a, b, c]: [Points; 3]) -> [Points; 3] {
+    const HEIGHT: f32 = 0.866_025_4;
+    let (sum, difference) = (b.plus(c), b.minus(c));
+    let middle = Points { re: a.re - sum.re * Four([0.5; 4]), im: a.im - sum.im * Four([0.5; 4]) };
+    let side =
+        Points { re: difference.im * Four([HEIGHT; 4]), im: difference.re * Four([HEIGHT; 4]) };
+    [
+        a.plus(sum),
+        Points { re: middle.re + side.re, im: middle.im - side.im },
+        Points { re: middle.re - side.re, im: middle.im + side.im },
+    ]
+}
+
+/// Fast transforms with `SIZE` values. `HALF` is half of that.
 pub(crate) struct Transform<const SIZE: usize, const HALF: usize> {
     /// Factors around the Fourier transform. They also hold the scale.
     twist: Vec<Points>,
@@ -429,7 +507,7 @@ impl<const SIZE: usize, const HALF: usize> Transform<SIZE, HALF> {
         }
     }
 
-    /// A cosine transform, divided by its size.
+    /// Does the same as [`Cosines::run`].
     pub fn cosines(&self, input: &[f32; SIZE], output: &mut [f32; SIZE]) {
         // It is made from a Fourier transform with half the size.
         let (mut points, mut other) = (Values::<HALF>::ZERO, Values::<HALF>::ZERO);
@@ -473,7 +551,7 @@ impl<const SIZE: usize, const HALF: usize> Transform<SIZE, HALF> {
         std::mem::swap(&mut from, &mut to);
 
         let (mut left, mut stride) = (quarter, 4);
-        while left >= 4 {
+        while left % 4 == 0 {
             for n in 0..left / 4 {
                 let roots = self.roots[n * stride / 4]
                     .map(|p| Points::all(Complex { re: p.re.0[0], im: p.im.0[0] }));
@@ -494,6 +572,22 @@ impl<const SIZE: usize, const HALF: usize> Transform<SIZE, HALF> {
             std::mem::swap(&mut from, &mut to);
             (left, stride) = (left / 4, 4 * stride);
         }
+        if left % 3 == 0 {
+            let third = HALF / 3;
+            left /= 3;
+            for n in 0..left {
+                let [first, second, _] = self.roots[n * stride / 4]
+                    .map(|p| Points::all(Complex { re: p.re.0[0], im: p.im.0[0] }));
+                for i in (0..stride).step_by(4) {
+                    let parts = [0, 1, 2].map(|j| Points::load(from, n * stride + j * third + i));
+                    let [a, b, c] = triangle(parts);
+                    a.store(to, 3 * n * stride + i);
+                    b.times(first).store(to, (3 * n + 1) * stride + i);
+                    c.times(second).store(to, (3 * n + 2) * stride + i);
+                }
+            }
+            std::mem::swap(&mut from, &mut to);
+        }
         if left == 2 {
             for i in (0..HALF / 2).step_by(4) {
                 let (a, b) = (Points::load(from, i), Points::load(from, HALF / 2 + i));
@@ -503,6 +597,13 @@ impl<const SIZE: usize, const HALF: usize> Transform<SIZE, HALF> {
             std::mem::swap(&mut from, &mut to);
         }
         from
+    }
+}
+
+impl<const SIZE: usize, const HALF: usize> Cosines for Transform<SIZE, HALF> {
+    fn run(&self, input: &[f32], output: &mut [f32]) {
+        const WRONG: &str = "the size fits";
+        self.cosines(input.try_into().expect(WRONG), output.try_into().expect(WRONG));
     }
 }
 
@@ -520,34 +621,33 @@ mod tests {
         (0..count).map(|_| next()).collect()
     }
 
-    fn check<const SIZE: usize, const HALF: usize>() {
-        let input = noise(SIZE);
-        let mut output = [0.0; SIZE];
-        Transform::<SIZE, HALF>::new().cosines(input[..].try_into().unwrap(), &mut output);
+    fn check(transform: &dyn Cosines, size: usize) {
+        let input = noise(size);
+        let mut output = vec![0.0; size];
+        transform.run(&input, &mut output);
         for (n, &value) in output.iter().enumerate() {
-            let phase = PI / SIZE as f64 * (n as f64 + 0.5);
+            let phase = PI / size as f64 * (n as f64 + 0.5);
             let parts = input.iter().enumerate();
             let sum: f64 =
                 parts.map(|(k, &x)| f64::from(x) * (phase * (k as f64 + 0.5)).cos()).sum();
-            assert!((sum / SIZE as f64 - f64::from(value)).abs() < 1e-6);
+            assert!((sum / size as f64 - f64::from(value)).abs() < 1e-6, "{size}");
         }
     }
 
     #[test]
     fn transforms_follow_their_definition() {
-        check::<32, 16>();
-        check::<64, 32>();
-        check::<128, 64>();
-        check::<256, 128>();
-        check::<512, 256>();
-        check::<1024, 512>();
+        check(&Transform::<32, 16>::new(), 32);
+        for size in [16, 24, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024] {
+            check(&*cosine_transform(size), size);
+        }
     }
 
     #[test]
     fn windows_follow_their_definition() {
         let spectrum: [f32; BLOCK] = noise(BLOCK).try_into().unwrap();
-        let mut overlap = Overlap::new(false);
-        let first = Filterbank::new().run(&spectrum, Sequence::Long, Shape::Sine, &mut overlap);
+        let mut overlap = Overlap::new(BLOCK, false);
+        let first =
+            Filterbank::new(BLOCK).run(&spectrum, Sequence::Long, Shape::Sine, &mut overlap);
         for (n, &sample) in first.iter().chain(&overlap.samples).enumerate().step_by(7) {
             let time = n as f64 + 0.5;
             let phase = PI / BLOCK as f64 * (time + BLOCK as f64 / 2.0);
@@ -561,7 +661,7 @@ mod tests {
 
     #[test]
     fn spectrum_is_the_opposite() {
-        let filterbank = Filterbank::new();
+        let filterbank = Filterbank::new(BLOCK);
         let sound = noise(5 * BLOCK);
         let (sine, kaiser) = (Shape::Sine, Shape::Kaiser);
         // The shape at the start of each block, and at its end
@@ -571,7 +671,7 @@ mod tests {
             (Sequence::Start, kaiser, sine),
             (Sequence::Stop, sine, kaiser),
         ];
-        let mut overlap = Overlap::new(true);
+        let mut overlap = Overlap::new(BLOCK, true);
         for (i, (sequence, before, after)) in blocks.into_iter().enumerate() {
             let mut part = sound[i * BLOCK..(i + 2) * BLOCK].to_vec();
             let spectrum = filterbank.spectrum(&mut part, sequence, before, after);
@@ -591,7 +691,8 @@ mod tests {
 
     #[test]
     fn overlapping_windows_keep_the_power() {
-        for window in [sine_window(BLOCK), kaiser_window(BLOCK, 4.0), kaiser_window(SHORT, 6.0)] {
+        for window in [sine_window(BLOCK), kaiser_window(BLOCK, 4.0), kaiser_window(BLOCK / 8, 6.0)]
+        {
             for (a, b) in window.iter().zip(window.iter().rev()) {
                 assert!((a * a + b * b - 1.0).abs() < 1e-6);
             }

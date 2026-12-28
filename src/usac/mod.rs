@@ -17,7 +17,7 @@ use crate::channel::Arrangement;
 use crate::channels::{ElementKind, Speaker};
 use crate::config::rate_index;
 use crate::error::{DecodeError, Result};
-use crate::filterbank::Filterbank;
+use crate::filterbank::{Filterbank, BLOCK};
 use crate::frame::Frame;
 use crate::highs::sound::Space;
 use crate::highs::Highs;
@@ -33,6 +33,7 @@ use surround::Surround;
 /// Decodes the packets of an xHE-AAC stream.
 pub(crate) struct Usac {
     config: UsacConfig,
+    filterbank: Filterbank,
     bands: &'static Bands,
     /// One for each element of the layout.
     elements: Vec<State>,
@@ -61,11 +62,15 @@ struct Earlier {
 
 impl Usac {
     pub fn new(config: UsacConfig) -> Self {
+        // Smaller blocks have the bands of a higher rate, so that they are as wide in time and
+        // frequency.
+        let bands_rate = u64::from(config.core_rate) * BLOCK as u64 / config.block as u64;
         let mut usac = Usac {
-            bands: bands(rate_index(config.core_rate)),
+            filterbank: Filterbank::new(config.block),
+            bands: bands(rate_index(bands_rate as u32), config.block),
             elements: Vec::new(),
-            highs: config.form().map(|form| (Subbands::new(), Space::new(form))),
-            speech: SpeechTools::new(),
+            highs: config.form().map(|form| (Subbands::new(form.low_bands), Space::new(form))),
+            speech: SpeechTools::new(config.block),
             ready: false,
             config,
         };
@@ -83,9 +88,11 @@ impl Usac {
                 _ => 1 + usize::from(*kind == ElementKind::Pair),
             };
             Some(State {
-                channels: (0..channels).map(channel::State::new).collect(),
+                channels: (0..channels)
+                    .map(|side| channel::State::new(side, self.config.block))
+                    .collect(),
                 stereo: stereo::State::new(),
-                highs: form.map(|form| Highs::new(channels, self.config.core_rate, BANDS, form)),
+                highs: form.map(|form| Highs::new(channels, self.config.rate, BANDS, form)),
                 surround: form.zip(*surround).map(|(form, settings)| Surround::new(settings, form)),
             })
         };
@@ -93,7 +100,7 @@ impl Usac {
         self.ready = false;
     }
 
-    pub fn decode(&mut self, filterbank: &Filterbank, packet: &[u8]) -> Result<Frame> {
+    pub fn decode(&mut self, packet: &[u8]) -> Result<Frame> {
         let earlier = self.read_earlier(packet);
         if earlier.is_err() {
             self.restart();
@@ -105,11 +112,11 @@ impl Usac {
             if !self.ready {
                 // Without them the sound would only fade in.
                 for packet in &earlier.packets {
-                    let _ = self.decode_alone(filterbank, packet);
+                    let _ = self.decode_alone(packet);
                 }
             }
         }
-        self.decode_alone(filterbank, packet)
+        self.decode_alone(packet)
     }
 
     /// Reads the packets that are repeated in this one, if there are any.
@@ -137,8 +144,8 @@ impl Usac {
     }
 
     /// Decodes a packet without a look at the ones repeated in it.
-    fn decode_alone(&mut self, filterbank: &Filterbank, packet: &[u8]) -> Result<Frame> {
-        let result = self.decode_parts(filterbank, &mut BitReader::new(packet));
+    fn decode_alone(&mut self, packet: &[u8]) -> Result<Frame> {
+        let result = self.decode_parts(&mut BitReader::new(packet));
         self.ready = result.is_ok();
         if !self.ready {
             self.restart();
@@ -146,7 +153,7 @@ impl Usac {
         result
     }
 
-    fn decode_parts(&mut self, filterbank: &Filterbank, bits: &mut BitReader) -> Result<Frame> {
+    fn decode_parts(&mut self, bits: &mut BitReader) -> Result<Frame> {
         let independent = bits.flag()?;
         if !independent && !self.ready {
             return Err(DecodeError::Invalid("a packet needs the one before it, which is missing"));
@@ -166,7 +173,7 @@ impl Usac {
             let (element, state) = elements.next().expect("the layout has all elements");
             let reader = Reader {
                 bands: self.bands,
-                filterbank,
+                filterbank: &self.filterbank,
                 speech: &self.speech,
                 rate: self.config.core_rate,
                 noise,
@@ -207,7 +214,7 @@ impl Usac {
         }
         channels.sort_by_key(|channel| channel.0);
         let (speakers, channels) = channels.into_iter().unzip();
-        Ok(Frame::new(self.config.core_rate * self.config.ratio as u32, speakers, channels))
+        Ok(Frame::new(self.config.rate, speakers, channels))
     }
 }
 

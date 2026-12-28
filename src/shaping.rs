@@ -3,7 +3,7 @@
 use crate::bits::BitReader;
 use crate::channel::Arrangement;
 use crate::error::{DecodeError, Result};
-use crate::filterbank::{Sequence, BLOCK, SHORT};
+use crate::filterbank::{Sequence, BLOCK};
 use std::f64::consts::PI;
 use std::ops::Range;
 
@@ -43,6 +43,7 @@ impl Shaping {
             let count = bits.bits(count_bits)?;
             let fine = count > 0 && bits.flag()?;
             let mut top = arrangement.ends.len();
+            let first = window * arrangement.window();
             for _ in 0..count {
                 let bottom = top.saturating_sub(bits.size(length_bits)?);
                 let order = bits.size(order_bits)?;
@@ -52,8 +53,8 @@ impl Shaping {
                 if order > 0 {
                     let downward = bits.flag()?;
                     let weights = read_weights(bits, order, fine)?;
-                    let start = window * SHORT + arrangement.start(bottom.min(limit));
-                    let end = window * SHORT + arrangement.start(top.min(limit));
+                    let start = first + arrangement.start(bottom.min(limit));
+                    let end = first + arrangement.start(top.min(limit));
                     filters.push(Filter { range: start..end, downward, weights, order });
                 }
                 top = bottom;
