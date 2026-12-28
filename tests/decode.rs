@@ -87,6 +87,12 @@ fn check_after(start: usize, file: &[u8], expected: &[u8]) {
 }
 
 #[test]
+fn decoders_can_move_to_other_threads() {
+    fn check<T: Send + Sync>() {}
+    check::<Decoder>();
+}
+
+#[test]
 fn stereo() {
     check(STEREO, include_bytes!("data/stereo.s16"));
 }

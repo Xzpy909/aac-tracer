@@ -1240,7 +1240,7 @@ pub(crate) static BETWEEN_SAMPLES: [f32; 65] = [
 ];
 
 /// One half of the filter that limits the filter for the pitch to low frequencies.
-pub(crate) static LOW_PASS: [f32; 13] = [
+pub(crate) const LOW_PASS: [f32; 13] = [
     0.08825, 0.08641, 0.081074, 0.072768, 0.062294, 0.050623, 0.038774, 0.027692, 0.01813,
     0.010578, 0.005221, 0.001946, 0.000385,
 ];

@@ -11,7 +11,7 @@ An AAC audio decoder in pure Rust, with no dependencies and no unsafe code.
 
 ## Status
 
-In development. What works:
+What works:
 
 - AAC-LC, the usual kind of AAC, with 8000 to 96000 Hz and up to 8 channels
 - HE-AAC version 1 and 2, with high frequencies (SBR) and stereo from one channel (parametric
@@ -42,7 +42,7 @@ latter is not allowed in the profile that files usually have.
 
 AAC SSR and blocks with 960 samples are not supported. AAC LD and ELD cannot have the extra
 protection against errors that the format allows. AAC ELD can store more channels as MPEG Surround,
-and then only the channels below that are decoded.
+and then only the channels below that are decoded. LATM and LOAS streams cannot be read.
 
 `.aac` files that say they are SSR are decoded as AAC-LC, because they usually are. Real SSR would
 sound wrong.
@@ -70,7 +70,16 @@ main exceptions, where FFmpeg does not do what the format says:
 
 FFmpeg does not have the speech part and stereo from one channel, so they were compared with FDK AAC
 2.0.2 on random streams. In about 99 percent of the short pieces that were compared, the difference
-is below 2 percent of the sound. It looks like rounding, because FDK AAC calculates with integers.
+is below 2 percent of the sound.
+
+They were also compared on 37 files of music and speech from two encoders, exhale and libxaac, with 12
+to 190 kbit/s. All of them decode without errors. FDK AAC refuses two of them, with predicted levels
+and with high frequencies shaped in time. Here they use all bits of every packet, as they should. In
+the other files without speech packets, the samples differ by 4 at most when both are rounded to 16
+bits. With speech packets, the difference is about 30 to 47 dB below the sound. It comes from
+rounding, because FDK AAC calculates with integers: speech repeats the sound before, and small
+differences can grow with it.
+
 These are the known exceptions for music and speech:
 
 - FDK AAC keeps the window shape of the last music block in blocks of speech with a spectrum. Here
@@ -123,6 +132,12 @@ quiet low ones. These are the exceptions:
 - FAAD2 is not exact for predictions with 480 samples, so only the transform for them was tested.
 
 ## Use
+
+```
+cargo add aac-tracer
+```
+
+It needs Rust 1.82 or newer.
 
 ```rust
 use aac_tracer::{AdtsReader, Decoder};

@@ -18,6 +18,7 @@ use crate::subbands::{JoinHistory, Subbands, BANDS, LOW_BANDS};
 use crate::tables::bands::{bands, Bands};
 use crate::usac::Usac;
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// Decodes the packets of a stream, one after the other.
 pub struct Decoder {
@@ -36,6 +37,12 @@ pub struct Decoder {
     extended: Option<Extended>,
     /// Decodes xHE-AAC. Most of the rest is not used then.
     usac: Option<Usac>,
+}
+
+impl fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoder").field("config", &self.config).finish_non_exhaustive()
+    }
 }
 
 impl Decoder {

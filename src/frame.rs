@@ -26,6 +26,7 @@ impl Frame {
     }
 
     /// The samples of each channel. They are from -1 to 1, but loud sound can go a bit above.
+    /// Damaged packets can be much louder, so limit the samples before you play them.
     pub fn channels(&self) -> &[Vec<f32>] {
         &self.channels
     }

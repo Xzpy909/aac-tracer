@@ -6,6 +6,7 @@ use crate::error::{DecodeError, Result};
 
 /// One packet of an ADTS stream, without its header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AdtsPacket<'a> {
     /// The MPEG-4 audio object type: 1 for Main, 2 for LC, 3 for SSR and 4 for LTP.
     pub object_type: u8,
