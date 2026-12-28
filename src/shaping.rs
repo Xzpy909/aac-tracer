@@ -66,6 +66,29 @@ impl Shaping {
             }
         }
     }
+
+    /// Does the opposite of `apply`.
+    pub fn undo(&self, spectrum: &mut [f32; BLOCK]) {
+        for filter in &self.filters {
+            let part = &mut spectrum[filter.range.clone()];
+            if filter.downward {
+                undo(part.iter_mut().rev(), filter);
+            } else {
+                undo(part.iter_mut(), filter);
+            }
+        }
+    }
+}
+
+fn undo<'a>(values: impl Iterator<Item = &'a mut f32>, filter: &Filter) {
+    // The values before, starting with the closest
+    let mut before = [0.0; LONGEST];
+    for value in values {
+        let old = *value;
+        *value += before.iter().zip(&filter.weights).map(|(a, b)| a * b).sum::<f32>();
+        before.copy_within(..LONGEST - 1, 1);
+        before[0] = old;
+    }
 }
 
 fn run<'a>(values: impl Iterator<Item = &'a mut f32>, filter: &Filter) {
@@ -127,6 +150,25 @@ mod tests {
         weights[..2].copy_from_slice(&[0.5, 0.25]);
         run_with::<8>(values.iter_mut(), &weights);
         assert_eq!(values, [1.0, -0.5, 0.0, 1.125]);
+    }
+
+    #[test]
+    fn undo_gives_the_values_back() {
+        let mut weights = [0.0; LONGEST];
+        weights[..3].copy_from_slice(&[0.5, -0.25, 0.125]);
+        let filters = [(3..40, false), (40..90, true)].map(|(range, downward)| Filter {
+            range,
+            downward,
+            weights,
+            order: 3,
+        });
+        let shaping = Shaping { filters: filters.into() };
+        let original: [f32; BLOCK] = std::array::from_fn(|i| (i * i % 17) as f32);
+        let mut values = original;
+        shaping.apply(&mut values);
+        assert!(values != original);
+        shaping.undo(&mut values);
+        assert!(values.iter().zip(&original).all(|(a, b)| (a - b).abs() < 1e-3));
     }
 
     #[test]

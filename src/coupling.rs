@@ -5,6 +5,7 @@ use crate::channel::{read_change, Channel, Content};
 use crate::channels::ElementKind;
 use crate::error::Result;
 use crate::filterbank::BLOCK;
+use crate::prediction::Profile;
 use crate::tables::bands::Bands;
 
 /// When the sound is added.
@@ -39,7 +40,7 @@ pub(crate) struct Target {
 }
 
 impl Coupling {
-    pub fn read(bits: &mut BitReader, bands: &'static Bands) -> Result<Self> {
+    pub fn read(bits: &mut BitReader, bands: &'static Bands, profile: Profile) -> Result<Self> {
         let tag = bits.bits(4)? as u8;
         let independent = bits.flag()?;
         let mut targets = Vec::new();
@@ -71,7 +72,7 @@ impl Coupling {
         let step = 0.125 * (1 << bits.bits(2)?) as f32;
         let gain = |value: i32| 2f32.powf((-step * value as f32).clamp(-60.0, 60.0));
 
-        let channel = Channel::read(bits, bands, None)?;
+        let channel = Channel::read(bits, bands, profile, None)?;
         let count = if independent { 1 } else { channel.contents.len() };
         let mut gains = vec![vec![1.0; count]];
         for _ in 1..lists {

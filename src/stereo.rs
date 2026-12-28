@@ -53,7 +53,24 @@ pub(crate) fn read_mask(bits: &mut BitReader, arrangement: &Arrangement) -> Resu
     }
 }
 
-/// Finishes the spectra of a pair. `mask` is there when both channels have the same arrangement.
+/// Makes left and right from channels that are stored as their middle and their difference. `mask` is
+/// from an arrangement that both share.
+pub(crate) fn split_middle(left: &mut Channel, right: &mut Channel, mask: &[bool]) {
+    let coded = |content| matches!(content, Content::Zero | Content::Coded(_));
+    for band in right.arrangement.group_bands().filter(|band| mask[band.index]) {
+        if coded(left.contents[band.index]) && coded(right.contents[band.index]) {
+            for range in band.ranges() {
+                let sides = left.spectrum[range.clone()].iter_mut().zip(&mut right.spectrum[range]);
+                for (a, b) in sides {
+                    (*a, *b) = (*a + *b, *a - *b);
+                }
+            }
+        }
+    }
+}
+
+/// Fills the bands of a pair that are noise or a copy. `mask` is there when both channels have the
+/// same arrangement.
 pub(crate) fn join(
     left: &mut Channel,
     right: &mut Channel,
@@ -67,7 +84,7 @@ pub(crate) fn join(
         // The left channel has the same bands only if the arrangement is shared.
         let left_content = mask.map(|_| left.contents[index]);
         for range in band.ranges() {
-            let source = &mut left.spectrum[range.clone()];
+            let source = &left.spectrum[range.clone()];
             let target = &mut right.spectrum[range];
             match right.contents[index] {
                 Content::Copy { negative } => {
@@ -84,15 +101,7 @@ pub(crate) fn join(
                     }
                 }
                 Content::Noise => noise.fill(target, right.factors[index]),
-                Content::Zero | Content::Coded(_) => {
-                    let coded = matches!(left_content, Some(Content::Zero | Content::Coded(_)));
-                    if marked && coded {
-                        // The channels are stored as their middle and their difference.
-                        for (a, b) in source.iter_mut().zip(target) {
-                            (*a, *b) = (*a + *b, *a - *b);
-                        }
-                    }
-                }
+                Content::Zero | Content::Coded(_) => {}
             }
         }
     }

@@ -11,6 +11,9 @@ const NOISE: &[u8] = include_bytes!("data/noise.aac");
 /// HE-AAC version 1 and 2. The low frequencies are from an encoder, and the rest is random.
 const EXTENDED: &[u8] = include_bytes!("data/extended.aac");
 const PARAMETRIC: &[u8] = include_bytes!("data/parametric.aac");
+/// AAC Main and AAC LTP. The predictions are random, so they do not make the files smaller.
+const MAIN: &[u8] = include_bytes!("data/main.aac");
+const LONG_TERM: &[u8] = include_bytes!("data/ltp.aac");
 const SURROUND: &[u8] = include_bytes!("data/surround.m4a");
 
 fn decode_adts(file: &[u8]) -> Vec<Result<Vec<Frame>, DecodeError>> {
@@ -55,6 +58,29 @@ fn stereo() {
 #[test]
 fn mono() {
     check(MONO, include_bytes!("data/mono.s16"));
+}
+
+#[test]
+fn prediction_of_coefficients() {
+    check(MAIN, include_bytes!("data/main.s16"));
+}
+
+#[test]
+fn prediction_from_earlier_sound() {
+    check(LONG_TERM, include_bytes!("data/ltp.s16"));
+}
+
+#[test]
+fn repeated_predictions_stay_finite() {
+    for file in [MAIN, LONG_TERM] {
+        let packets: Vec<_> = AdtsReader::new(file).map(Result::unwrap).collect();
+        let mut decoder = Decoder::new(packets[0].config().unwrap());
+        for packet in packets.iter().flat_map(|packet| std::iter::repeat_n(packet, 200)) {
+            for frame in decoder.decode_adts(packet).unwrap() {
+                assert!(frame.channels().iter().flatten().all(|sample| sample.is_finite()));
+            }
+        }
+    }
 }
 
 #[test]
@@ -127,7 +153,7 @@ fn rounds() -> usize {
 #[test]
 fn damaged_files_do_not_panic() {
     let mut random = Random(1);
-    for file in [STEREO, MONO, NOISE, EXTENDED, PARAMETRIC] {
+    for file in [STEREO, MONO, NOISE, EXTENDED, PARAMETRIC, MAIN, LONG_TERM] {
         for _ in 0..rounds() {
             let mut damaged = file.to_vec();
             for _ in 0..=random.below(30) {
@@ -179,4 +205,8 @@ fn goes_on_after_a_damaged_packet() {
     assert_eq!(result.len(), whole.len());
     assert!(result[5].is_err());
     assert_eq!(result[8..], whole[8..]);
+
+    // The packet after the damaged one is decoded like the first one of a file.
+    let mut decoder = Decoder::new(packets[6].config().unwrap());
+    assert_eq!(result[6], decoder.decode_adts(&packets[6]));
 }

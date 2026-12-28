@@ -3,6 +3,7 @@
 use crate::bits::{BitReader, Book};
 use crate::error::{DecodeError, Result};
 use crate::filterbank::{Sequence, Shape, BLOCK, SHORT};
+use crate::prediction::{Prediction, Profile};
 use crate::shaping::Shaping;
 use crate::tables::bands::Bands;
 use crate::tables::huffman::{self, Codes};
@@ -19,6 +20,7 @@ pub(crate) struct Arrangement {
     /// The first window after each group. The windows of a group share their scale factors.
     pub groups: [usize; 8],
     pub group_count: usize,
+    pub prediction: Prediction,
 }
 
 /// One band of one group of windows.
@@ -41,7 +43,33 @@ impl GroupBand {
 }
 
 impl Arrangement {
-    pub fn read(bits: &mut BitReader, bands: &'static Bands) -> Result<Self> {
+    pub fn read(bits: &mut BitReader, bands: &'static Bands, profile: Profile) -> Result<Self> {
+        let (mut arrangement, predicted) = Self::read_shared(bits, bands)?;
+        if predicted {
+            arrangement.prediction = Prediction::read(bits, profile, arrangement.bands)?;
+        }
+        Ok(arrangement)
+    }
+
+    /// Reads what a pair shares. Gives one for each channel, as their predictions can differ.
+    pub fn read_pair(
+        bits: &mut BitReader,
+        bands: &'static Bands,
+        profile: Profile,
+    ) -> Result<[Self; 2]> {
+        let (mut left, predicted) = Self::read_shared(bits, bands)?;
+        if predicted {
+            left.prediction = Prediction::read(bits, profile, left.bands)?;
+        }
+        let mut right = left.clone();
+        if predicted && profile == Profile::LongTerm {
+            right.prediction = Prediction::read(bits, profile, right.bands)?;
+        }
+        Ok([left, right])
+    }
+
+    /// Reads all but the prediction, and whether there is data for that.
+    fn read_shared(bits: &mut BitReader, bands: &'static Bands) -> Result<(Self, bool)> {
         bits.flag()?; // reserved
         let sequence = match bits.bits(2)? {
             0 => Sequence::Long,
@@ -52,6 +80,7 @@ impl Arrangement {
         let shape = if bits.flag()? { Shape::Kaiser } else { Shape::Sine };
         let (count, ends);
         let (mut groups, mut group_count) = ([0; 8], 0);
+        let mut predicted = false;
         if sequence == Sequence::Short {
             count = bits.size(4)?;
             ends = bands.short;
@@ -65,14 +94,19 @@ impl Arrangement {
             count = bits.size(6)?;
             ends = bands.long;
             (groups[0], group_count) = (1, 1);
-            if bits.flag()? {
-                return Err(DecodeError::Unsupported("prediction from earlier blocks"));
-            }
+            predicted = bits.flag()?;
         }
         if count > ends.len() {
             return Err(DecodeError::Invalid("there are too many bands"));
         }
-        Ok(Arrangement { sequence, shape, bands: count, ends, groups, group_count })
+        let prediction = Prediction::Missing;
+        let arrangement =
+            Arrangement { sequence, shape, bands: count, ends, groups, group_count, prediction };
+        Ok((arrangement, predicted))
+    }
+
+    pub fn is_short(&self) -> bool {
+        self.sequence == Sequence::Short
     }
 
     /// The bands that there are data for, in the order of the stream.
@@ -129,12 +163,13 @@ impl Channel {
     pub fn read(
         bits: &mut BitReader,
         bands: &'static Bands,
+        profile: Profile,
         shared: Option<&Arrangement>,
     ) -> Result<Self> {
         let gain = bits.bits(8)? as i32;
         let arrangement = match shared {
             Some(shared) => shared.clone(),
-            None => Arrangement::read(bits, bands)?,
+            None => Arrangement::read(bits, bands, profile)?,
         };
         let contents = read_contents(bits, &arrangement)?;
         let factors = read_factors(bits, &contents, gain)?;
