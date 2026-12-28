@@ -98,8 +98,8 @@ impl Sizes {
 /// The row of `PAIRS` for the sizes around a pair.
 #[inline]
 fn row(place: u32) -> usize {
-    const LAST: usize = NEIGHBORHOODS.len() - 1;
-    match NEIGHBORHOODS[..LAST].binary_search_by_key(&place, |entry| entry.0) {
+    let last = NEIGHBORHOODS.len() - 1;
+    match NEIGHBORHOODS[..last].binary_search_by_key(&place, |entry| entry.0) {
         Ok(i) => usize::from(NEIGHBORHOODS[i].1),
         Err(i) => usize::from(BETWEEN[i]),
     }
