@@ -89,7 +89,7 @@ impl Parametric {
     /// Makes the left and the right channel from the subbands of a block, and the samples after it.
     /// Calls `use_columns` with each of their columns.
     pub fn split(&mut self, columns: &[Column], mut use_columns: impl FnMut(&Column, &Column)) {
-        let lowest = self.divider.collect(columns);
+        let lowest = self.divider.collect(columns, COLUMNS);
 
         let fine = self.stream.loudness.is_some_and(|mode| mode >= 3);
         let other_mix = self.stream.coherence.is_some_and(|mode| mode >= 3);

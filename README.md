@@ -17,8 +17,9 @@ In development. What works:
 - HE-AAC version 1 and 2, with high frequencies (SBR) and stereo from one channel (parametric
   stereo)
 - AAC Main and AAC LTP, which predict from earlier blocks
-- xHE-AAC (USAC) for music and speech, with one or two times the sample rate of the core, and with
-  stereo from one channel (MPEG Surround)
+- xHE-AAC (USAC) for music and speech, with all kinds of high frequencies: also harmonic, shaped in
+  time, predicted, and with four times the sample rate of the core
+- Stereo from one channel in xHE-AAC (MPEG Surround)
 - Reading `.aac` files (ADTS), and packets from containers such as MP4 and Matroska
 
 The sound is the same as with FFmpeg in the AAC-LC and HE-AAC version 1 files of its test suite. The
@@ -31,13 +32,10 @@ uses 20 bands when a file has 34. The samples of files that have these differ mo
 On one core of a desktop computer, a second of stereo sound takes about 0.4 milliseconds in AAC-LC
 and 0.8 milliseconds in HE-AAC. xHE-AAC takes about 2.5 times as long as AAC-LC, and speech in it up
 to 3 times as long as music. Stereo from one channel takes 1.4 to 1.8 times as long as two channels
-with high frequencies. A stereo decoder keeps 25 KB for AAC-LC and 90 KB for HE-AAC.
+with high frequencies, and files that can have harmonic ones take up to twice as long, even in
+packets that do not use them. A stereo decoder keeps 25 KB for AAC-LC and 90 KB for HE-AAC.
 
-xHE-AAC is not complete. Packets that need one of these give an error that says so:
-
-- the new kinds of high frequencies: harmonic, shaped in time, predicted, or with four times the
-  sample rate
-- blocks with 768 samples
+xHE-AAC is not complete: files with blocks of 768 samples give an error that says so.
 
 The loudness that an xHE-AAC file can store is not used.
 
@@ -89,6 +87,21 @@ And these are the ones for stereo from one channel:
 - In about 1 of 13 streams with stored loudness in time, the sound differs for a short time where
   that starts. The reason is not known. Here it works as in libxaac.
 
+The new kinds of high frequencies were compared with FDK AAC too. In steady sounds, the difference is
+about 0.1 percent. In sounds that are sometimes very quiet, FDK AAC adds rounding noise to harmonic
+ones. These are the other exceptions:
+
+- Harmonics can be made from two subbands that are one pitch apart. If that is just at the border of
+  two subbands, rounding decides in FDK AAC which one is used. Here it is exact.
+- If the high frequencies end at twice the frequency where they start, FDK AAC leaves the last
+  subbands without harmonics.
+- If only one channel of a pair has harmonics, FDK AAC can limit the other one in the wrong bands.
+- Predicted levels are different for each time step, and FDK AAC makes them smooth in another way.
+- There are two ways to predict levels. After a change from one to the other, up to 4 milliseconds
+  differ. The reason is not known. Here it works as in libxaac.
+- Predicted levels can go on into the next packet. If that one has none, the sound has a short gap,
+  as in FDK AAC.
+
 ## Use
 
 ```rust
@@ -121,7 +134,7 @@ cargo run --release --example aacdec -- input.m4a output.wav
 The decoder is new code. How the format works was learned from the AAC decoder that PacketVideo
 made for Android. The tables in `src/tables` are taken from it. For xHE-AAC, the source was libxaac,
 which Ittiam Systems made for Android. The tables in `src/tables/usac.rs`,
-`src/tables/speech.rs` and `src/tables/surround.rs` are from there.
+`src/tables/speech.rs`, `src/tables/surround.rs` and `src/tables/levels.rs` are from there.
 
 ## License
 

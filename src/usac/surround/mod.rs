@@ -12,7 +12,7 @@ mod shape;
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
 use crate::filterbank::Complex;
-use crate::highs::sound::{COLUMNS, EXTRA};
+use crate::highs::sound::{Form, EXTRA};
 use crate::pieces::{join, Divider, Sample, ALL, DIVIDED, PIECES};
 use crate::subbands::{Column, JoinHistory, LowColumn, Subbands, BANDS, LOW_BANDS};
 use change::Changer;
@@ -161,20 +161,25 @@ pub(crate) struct Surround {
     /// The angles at the end of the last block, for smooth changes.
     turns: [[f32; 2]; FINEST],
     /// The last columns of low subbands, for the mix and the second channel.
-    low: [[LowColumn; EXTRA]; 2],
+    low: [Vec<LowColumn>; 2],
     /// The columns of the left and the right side.
     sides: [Vec<Column>; 2],
     history: [JoinHistory; 2],
 }
 
 impl Surround {
-    pub fn new(settings: Settings) -> Self {
+    pub fn new(settings: Settings, form: Form) -> Self {
+        let columns = form.columns();
+        // The second channel has to wait for the high frequencies of the first one, if they are
+        // added before this.
+        let highs_last = settings.rest.is_some_and(|rest| rest.highs_last);
+        let late = if highs_last { EXTRA } else { form.late() };
         let band = |finest: usize| {
             settings.starts.partition_point(|&start| usize::from(start) <= finest) - 1
         };
         Surround {
             settings,
-            reader: Reader::new(),
+            reader: Reader::new(columns),
             data: Data::default(),
             band_of: FINEST_OF.map(band),
             dividers: [Divider::new(), Divider::new()],
@@ -182,8 +187,8 @@ impl Surround {
             shaper: Shaper::new(),
             last: [Mix::default(); FINEST],
             turns: [[0.0; 2]; FINEST],
-            low: [[LowColumn::ZERO; EXTRA]; 2],
-            sides: [vec![Column::ZERO; COLUMNS], vec![Column::ZERO; COLUMNS]],
+            low: [vec![LowColumn::ZERO; late], vec![LowColumn::ZERO; late]],
+            sides: [vec![Column::ZERO; columns], vec![Column::ZERO; columns]],
             history: [JoinHistory::new(BANDS), JoinHistory::new(BANDS)],
         }
     }
@@ -203,8 +208,9 @@ impl Surround {
             column.im[..LOW_BANDS].copy_from_slice(&low.im);
             column
         };
-        let columns = before.iter().chain(new).map(widen).collect();
-        before.copy_from_slice(&new[COLUMNS - EXTRA..]);
+        before.extend_from_slice(new);
+        let columns = before.iter().take(new.len() + EXTRA).map(widen).collect();
+        before.drain(..new.len());
         columns
     }
 
@@ -212,8 +218,9 @@ impl Surround {
     /// `rest` has those of the second channel.
     pub fn split(&mut self, mix: &[Column], rest: Option<&[Column]>) {
         let loudness = LOUDNESS[self.settings.loudness];
-        let lowest = self.dividers[0].collect(mix);
-        let rest = rest.map(|columns| (columns, self.dividers[1].collect(columns)));
+        let lowest = self.dividers[0].collect(mix, self.sides[0].len());
+        let rest =
+            rest.map(|columns| (columns, self.dividers[1].collect(columns, self.sides[0].len())));
         let data = std::mem::take(&mut self.data);
         let goals = self.goals(&data);
         let mut start = 0;
@@ -223,7 +230,7 @@ impl Surround {
                 let factors = self.factors(&goals, part);
                 let mut sound = self.dividers[0].divide(&lowest, i, column);
                 scale(&mut sound, loudness);
-                let changed = self.changer.run(&sound, data.sudden[i]);
+                let changed = self.changer.run(&sound, data.sudden.get(i).copied().flatten());
                 let mut direct = factors.each_ref().map(|[factors, ..]| product(factors, &sound));
                 if let Some((columns, lowest)) = &rest {
                     let mut rest = self.dividers[1].divide(lowest, i, &columns[i]);
@@ -237,7 +244,10 @@ impl Surround {
                 match self.settings.shaping {
                     Shaping::Mix => self.shaper.follow_mix(&direct, &mut changed, data.shaped),
                     Shaping::Stored(_) => {
-                        let levels = data.levels.each_ref().map(|levels| levels.map(|l| l[i]));
+                        let levels = data
+                            .levels
+                            .each_ref()
+                            .map(|levels| levels.as_ref().map(|levels| levels[i]));
                         self.shaper.follow_stored(&sound, &mut direct, &changed, levels);
                     }
                     Shaping::None | Shaping::Sudden => {}
@@ -262,12 +272,13 @@ impl Surround {
 
     /// Changes the columns of a side.
     pub fn replace(&mut self, side: usize, columns: &[Column]) {
-        self.sides[side].copy_from_slice(&columns[..COLUMNS]);
+        let count = self.sides[side].len();
+        self.sides[side].copy_from_slice(&columns[..count]);
     }
 
     /// Makes sound from the columns of a side. The result is from -1 to 1.
     pub fn sound(&mut self, side: usize, filters: &Subbands) -> Vec<f32> {
-        let mut sound = vec![0.0; COLUMNS * BANDS];
+        let mut sound = vec![0.0; self.sides[side].len() * BANDS];
         for (column, samples) in self.sides[side].iter().zip(sound.chunks_exact_mut(BANDS)) {
             filters.join(&mut self.history[side], column, samples);
         }

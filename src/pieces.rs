@@ -29,8 +29,9 @@ const TWO: [f64; 7] = [0.0, 0.01899487526049, 0.0, -0.07293139167538, 0.0, 0.305
 
 /// One sample of each piece and of each subband above them.
 pub(crate) type Sample = Values<ALL>;
-/// The samples of the lowest subbands for a block, with those before and after it.
-pub(crate) type Lowest = [Values<{ REACH + COLUMNS + EXTRA }>; DIVIDED];
+/// The samples of the lowest subbands for a block, with those before and after it. A block can have up
+/// to twice as many as usual.
+pub(crate) type Lowest = [Values<{ REACH + 2 * (COLUMNS + EXTRA) }>; DIVIDED];
 
 pub(crate) struct Divider {
     /// The last samples of the lowest subbands.
@@ -58,8 +59,9 @@ impl Divider {
         }
     }
 
-    /// Collects the samples of the lowest subbands. `columns` has a block and the samples after it.
-    pub fn collect(&mut self, columns: &[Column]) -> Lowest {
+    /// Collects the samples of the lowest subbands. `columns` has `count` of them for a block,
+    /// and then those after it.
+    pub fn collect(&mut self, columns: &[Column], count: usize) -> Lowest {
         let mut lowest = [Values::ZERO; DIVIDED];
         for (k, (lowest, before)) in lowest.iter_mut().zip(&mut self.before).enumerate() {
             lowest.re[..REACH].copy_from_slice(&before.re);
@@ -67,8 +69,8 @@ impl Divider {
             for (i, column) in columns.iter().enumerate() {
                 lowest.set(REACH + i, column.get(k));
             }
-            before.re.copy_from_slice(&lowest.re[COLUMNS..COLUMNS + REACH]);
-            before.im.copy_from_slice(&lowest.im[COLUMNS..COLUMNS + REACH]);
+            before.re.copy_from_slice(&lowest.re[count..count + REACH]);
+            before.im.copy_from_slice(&lowest.im[count..count + REACH]);
         }
         lowest
     }

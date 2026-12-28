@@ -3,7 +3,6 @@
 use super::{Settings, Shaping, FINEST};
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
-use crate::highs::sound::COLUMNS;
 use crate::tables::surround::{self as codes, LongTree, PairTrees};
 
 /// One value for each band.
@@ -17,9 +16,9 @@ pub(super) struct Data {
     /// Whether the changed sound of each side follows the loudness of the mix.
     pub shaped: [bool; 2],
     /// The loudness of each side in time, if it is stored.
-    pub levels: [Option<[f32; COLUMNS]>; 2],
+    pub levels: [Option<Vec<f32>>; 2],
     /// The samples with a sudden sound. The number is how far it is turned, in eighths.
-    pub sudden: [Option<u8>; COLUMNS],
+    pub sudden: Vec<Option<u8>>,
 }
 
 /// Values that are reached at one moment.
@@ -59,6 +58,8 @@ struct Last {
 
 /// Reads packets, and keeps what the next one needs.
 pub(super) struct Reader {
+    /// How many columns of subbands a block has.
+    columns: usize,
     last: [Last; 3],
     smooth: [bool; FINEST],
     smooth_length: f32,
@@ -79,8 +80,8 @@ fn groups(bands: usize, width: usize) -> impl Iterator<Item = std::ops::Range<us
 }
 
 impl Reader {
-    pub fn new() -> Self {
-        Reader { last: [Last::ZERO; 3], smooth: [false; FINEST], smooth_length: 256.0 }
+    pub fn new(columns: usize) -> Self {
+        Reader { columns, last: [Last::ZERO; 3], smooth: [false; FINEST], smooth_length: 256.0 }
     }
 
     pub fn read(
@@ -95,9 +96,11 @@ impl Reader {
             free = bits.flag()?;
             count = bits.size(3)? + 1;
         }
+        let columns = self.columns;
+        let size = columns.trailing_zeros();
         let mut ends: Vec<usize> = Vec::with_capacity(count + 1);
         for i in 0..count {
-            let end = if free { bits.size(5)? + 1 } else { COLUMNS * (i + 1) / count };
+            let end = if free { bits.size(size)? + 1 } else { columns * (i + 1) / count };
             if ends.last().is_some_and(|&last| last >= end) {
                 return Err(DecodeError::Invalid("the stereo image goes back in time"));
             }
@@ -146,17 +149,17 @@ impl Reader {
                 smooth_length: self.smooth_length,
             });
         }
-        if let Some(last) = data.sets.last().filter(|last| last.end < COLUMNS) {
-            data.sets.push(Set { end: COLUMNS, ..last.clone() });
+        if let Some(last) = data.sets.last().filter(|last| last.end < columns) {
+            data.sets.push(Set { end: columns, ..last.clone() });
         }
 
         if settings.shaping != Shaping::None && bits.flag()? {
             match settings.shaping {
-                Shaping::Sudden => data.sudden = read_sudden(bits)?,
+                Shaping::Sudden => data.sudden = read_sudden(bits, columns)?,
                 Shaping::Stored(steps) => {
                     let stored = [bits.flag()?, bits.flag()?];
                     for (levels, _) in data.levels.iter_mut().zip(stored).filter(|side| side.1) {
-                        *levels = Some(read_levels(bits, steps)?);
+                        *levels = Some(read_levels(bits, columns, steps)?);
                     }
                 }
                 _ => data.shaped = [bits.flag()?, bits.flag()?],
@@ -499,12 +502,12 @@ fn plain(bits: &mut BitReader, tree: &LongTree) -> Result<i32> {
 }
 
 /// Reads the loudness in time.
-fn read_levels(bits: &mut BitReader, steps: u8) -> Result<[f32; COLUMNS]> {
-    let mut levels = [0.0; COLUMNS];
+fn read_levels(bits: &mut BitReader, columns: usize, steps: u8) -> Result<Vec<f32>> {
+    let mut levels = vec![0.0; columns];
     let mut start = 0;
-    while start < COLUMNS {
+    while start < columns {
         let code = plain(bits, codes::ENVELOPE)?;
-        let end = (start + 1 + (code & 15) as usize).min(COLUMNS);
+        let end = (start + 1 + (code & 15) as usize).min(columns);
         levels[start..end].fill(2f32.powf((code >> 4) as f32 / f32::from(steps) - 1.0));
         start = end;
     }
@@ -513,16 +516,17 @@ fn read_levels(bits: &mut BitReader, steps: u8) -> Result<[f32; COLUMNS]> {
 
 /// Reads the samples that have a sudden sound. They are stored as the number of their pattern, when
 /// all patterns with so many of them are in a list.
-fn read_sudden(bits: &mut BitReader) -> Result<[Option<u8>; COLUMNS]> {
+fn read_sudden(bits: &mut BitReader, columns: usize) -> Result<Vec<Option<u8>>> {
     /// The number of ways to choose `count` samples from the first `from`.
-    fn ways(from: usize, count: usize) -> u64 {
-        (0..count).fold(1, |ways, i| ways * from.saturating_sub(i) as u64 / (i as u64 + 1))
+    fn ways(from: usize, count: usize) -> u128 {
+        (0..count).fold(1, |ways, i| ways * from.saturating_sub(i) as u128 / (i as u128 + 1))
     }
-    let mut left = bits.size(4)? + 1;
-    let size = 64 - (ways(COLUMNS, left) - 1).leading_zeros();
-    let mut number = u64::from(bits.bits(size)?);
-    let mut sudden = [None; COLUMNS];
-    for k in (0..COLUMNS).rev() {
+    let mut left = bits.size(columns.trailing_zeros() - 1)? + 1;
+    let size = 128 - (ways(columns, left) - 1).leading_zeros();
+    let high = bits.bits(size.saturating_sub(32))?;
+    let mut number = u128::from(high) << 32 | u128::from(bits.bits(size.min(32))?);
+    let mut sudden = vec![None; columns];
+    for k in (0..columns).rev() {
         let without = ways(k, left);
         if left > 0 && number >= without {
             number -= without;
@@ -565,12 +569,12 @@ mod tests {
     #[test]
     fn patterns_of_sudden_sounds() {
         // One of 32 samples needs 5 bits, and then its turn follows.
-        let found = read_sudden(&mut BitReader::new(&[0b0000_1001, 0b0110_0000])).unwrap();
-        let sudden: Vec<_> = (0..COLUMNS).filter(|&i| found[i].is_some()).collect();
+        let found = read_sudden(&mut BitReader::new(&[0b0000_1001, 0b0110_0000]), 32).unwrap();
+        let sudden: Vec<_> = (0..32).filter(|&i| found[i].is_some()).collect();
         assert_eq!(sudden, [18]);
         assert_eq!(found[18], Some(6));
         // With two samples, the first patterns have the earliest ones.
-        let found = read_sudden(&mut BitReader::new(&[0b0001_0000, 0, 0b1010_0000]));
+        let found = read_sudden(&mut BitReader::new(&[0b0001_0000, 0, 0b1010_0000]), 32);
         assert_eq!(found.unwrap()[..3], [Some(0), Some(5), None]);
     }
 }
