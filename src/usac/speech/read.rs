@@ -3,10 +3,9 @@
 use super::filter::{read_filters, read_size, Frequencies};
 use super::lattice::read_point;
 use super::pulses::{read_pulses, STEP};
-use super::{PART, STEPS};
+use super::Parts;
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
-use crate::filterbank::SHORT;
 use crate::usac::numbers::Sizes;
 
 /// The data of a packet for one channel.
@@ -72,14 +71,14 @@ impl Pitch {
 /// What makes up for the missing overlap at the border between music and pulses.
 pub(crate) struct Correction {
     pub(super) gain: f32,
-    /// A spectrum with 64 or 128 values.
+    /// A spectrum with as many values as half of the fade has.
     pub(super) numbers: Vec<f32>,
 }
 
 impl Correction {
-    pub fn read(bits: &mut BitReader, short: bool) -> Result<Self> {
+    pub fn read(bits: &mut BitReader, count: usize) -> Result<Self> {
         let gain = 10f32.powf(bits.bits(7)? as f32 / 28.0);
-        Ok(Correction { gain, numbers: read_numbers(bits, if short { SHORT / 2 } else { SHORT })? })
+        Ok(Correction { gain, numbers: read_numbers(bits, count)? })
     }
 }
 
@@ -97,6 +96,7 @@ impl Packet {
     pub fn read(
         bits: &mut BitReader,
         independent: bool,
+        parts: Parts,
         range: PitchRange,
         after_pulses: bool,
         before: &Frequencies,
@@ -120,24 +120,26 @@ impl Packet {
         let mut data = Vec::with_capacity(lengths.len());
         let mut after_pulses = after_pulses;
         let mut first_spectrum = true;
-        for (i, &parts) in lengths.iter().enumerate() {
+        for (i, &count) in lengths.iter().enumerate() {
             let pulses = spectra >> i & 1 == 0;
             let stored =
                 if i == 0 { after_speech && with_correction } else { pulses != after_pulses };
-            let correction = if stored { Some(read_numbers(bits, SHORT)?) } else { None };
+            let correction =
+                if stored { Some(read_numbers(bits, parts.half_fade())?) } else { None };
             let block = if pulses {
-                read_steps(bits, pulse_mode, range)?
+                read_steps(bits, parts.steps(), pulse_mode, range)?
             } else {
-                read_spectrum(bits, parts, std::mem::take(&mut first_spectrum), independent, sizes)?
+                let first = std::mem::take(&mut first_spectrum);
+                read_spectrum(bits, count * parts.size, first, independent, sizes)?
             };
-            data.push((parts, correction, block));
+            data.push((count, correction, block));
             after_pulses = pulses;
         }
 
         let filters = read_filters(bits, lengths, (after_speech).then_some(before))?;
         let correction = if !after_speech && with_correction {
-            let short = bits.flag()?;
-            Some(Correction::read(bits, short)?)
+            let count = if bits.flag()? { parts.half_fade() / 2 } else { parts.half_fade() };
+            Some(Correction::read(bits, count)?)
         } else {
             None
         };
@@ -152,13 +154,16 @@ impl Packet {
     }
 }
 
-fn read_steps(bits: &mut BitReader, mode: usize, range: PitchRange) -> Result<Data> {
+fn read_steps(bits: &mut BitReader, count: usize, mode: usize, range: PitchRange) -> Result<Data> {
     let level = bits.bits(2)? as f32 * 12.0 + 18.0;
-    let mut steps: Vec<Step> = Vec::with_capacity(STEPS);
-    for i in 0..STEPS {
-        let pitch = match steps.last() {
-            Some(before) if i % 2 != 0 => range.read_near(bits, before.pitch)?,
-            _ => range.read(bits)?,
+    let mut steps: Vec<Step> = Vec::with_capacity(count);
+    for i in 0..count {
+        // Most steps have a pitch that is close to the one of another step. Only the first one does
+        // not, and the third one if there are four.
+        let other = if count == 3 { 0 } else { i / 2 * 2 };
+        let pitch = match steps.get(other) {
+            Some(before) => range.read_near(bits, before.pitch)?,
+            None => range.read(bits)?,
         };
         steps.push(Step {
             pitch,
@@ -172,7 +177,7 @@ fn read_steps(bits: &mut BitReader, mode: usize, range: PitchRange) -> Result<Da
 
 fn read_spectrum(
     bits: &mut BitReader,
-    parts: usize,
+    count: usize,
     first: bool,
     independent: bool,
     sizes: &mut Sizes,
@@ -182,8 +187,8 @@ fn read_spectrum(
     if first && (independent || bits.flag()?) {
         sizes.restart();
     }
-    let mut numbers = vec![0; parts * PART];
-    sizes.read(bits, parts * PART, &mut numbers)?;
+    let mut numbers = vec![0; count];
+    sizes.read(bits, count, &mut numbers)?;
     Ok(Data::Spectrum(Spectrum { noise, level, numbers }))
 }
 

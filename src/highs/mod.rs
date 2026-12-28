@@ -33,11 +33,12 @@ pub(crate) struct Highs {
 }
 
 impl Highs {
-    /// The output has 64 subbands, or 32 if it has the same rate as the core.
-    pub fn new(channels: usize, core_rate: u32, output_bands: usize, form: Form) -> Self {
+    /// `rate` is the one with the high frequencies. The output has 64 subbands, or 32 if it leaves the
+    /// upper half away.
+    pub fn new(channels: usize, rate: u32, output_bands: usize, form: Form) -> Self {
         Highs {
             form,
-            rate: form.per_step as u32 * core_rate,
+            rate,
             header: None,
             predicted: 0,
             previous: vec![Previous::new(); channels],
@@ -128,7 +129,7 @@ impl Highs {
         if self.header.as_ref().map(|old| old.0) != Some(header) {
             let restart = self.header.as_ref().map(|old| old.0.tuning) != Some(header.tuning);
             self.header = None;
-            self.header = Some((header, Bands::new(&header, self.rate, self.form.low_bands())?));
+            self.header = Some((header, Bands::new(&header, self.rate, self.form.low_bands)?));
             if restart {
                 self.channels.iter_mut().for_each(Channel::restart);
             }

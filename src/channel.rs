@@ -2,7 +2,7 @@
 
 use crate::bits::{BitReader, Book};
 use crate::error::{DecodeError, Result};
-use crate::filterbank::{Sequence, Shape, BLOCK, SHORT};
+use crate::filterbank::{Sequence, Shape, BLOCK};
 use crate::prediction::{Prediction, Profile};
 use crate::shaping::Shaping;
 use crate::tables::bands::Bands;
@@ -30,6 +30,8 @@ pub(crate) struct GroupBand {
     pub index: usize,
     first_window: usize,
     end_window: usize,
+    /// The size of a window.
+    window: usize,
     start: usize,
     end: usize,
 }
@@ -42,8 +44,10 @@ impl GroupBand {
 
     /// Where the coefficients of the band are, for each window.
     pub fn ranges(self) -> impl Iterator<Item = std::ops::Range<usize>> {
-        (self.first_window..self.end_window)
-            .map(move |window| window * SHORT + self.start..window * SHORT + self.end)
+        (self.first_window..self.end_window).map(move |number| {
+            let window = number * self.window;
+            window + self.start..window + self.end
+        })
     }
 }
 
@@ -140,6 +144,11 @@ impl Arrangement {
         self.sequence == Sequence::Short
     }
 
+    /// How many coefficients each window has.
+    pub fn window(&self) -> usize {
+        self.start(self.ends.len())
+    }
+
     /// The bands that there are data for, in the order of the stream.
     pub fn group_bands(&self) -> impl Iterator<Item = GroupBand> + '_ {
         self.groups[..self.group_count].iter().enumerate().flat_map(move |(group, &end_window)| {
@@ -148,6 +157,7 @@ impl Arrangement {
                 index: group * self.bands + band,
                 first_window,
                 end_window,
+                window: self.window(),
                 start: self.start(band),
                 end: usize::from(self.ends[band]),
             })

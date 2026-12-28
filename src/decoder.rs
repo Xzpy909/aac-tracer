@@ -53,9 +53,9 @@ impl Decoder {
         Decoder {
             extended,
             layout_in_packets: config.layout.is_none(),
-            filterbank: Filterbank::new(),
+            filterbank: Filterbank::new(BLOCK),
             noise: Noise::new(),
-            overlaps: vec![Overlap::new(config.profile == Profile::LongTerm); channels],
+            overlaps: vec![Overlap::new(BLOCK, config.profile == Profile::LongTerm); channels],
             coupling_overlaps: BTreeMap::new(),
             predictors: BTreeMap::new(),
             usac: config.usac.as_ref().map(|usac| Usac::new(usac.clone())),
@@ -64,7 +64,8 @@ impl Decoder {
     }
 
     /// Decodes a packet from a container such as MP4 or Matroska. It gives 1024 samples for each
-    /// channel, or 2048 samples with twice the sample rate for HE-AAC.
+    /// channel, or 2048 samples with twice the sample rate for HE-AAC. In xHE-AAC it can also be 768
+    /// or 4096 samples.
     ///
     /// Not every stream says at the start that it is HE-AAC. The number of samples, the sample
     /// rate and the number of channels can then change with the first packets.
@@ -77,7 +78,7 @@ impl Decoder {
     /// another sample rate or other speakers.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Frame> {
         match &mut self.usac {
-            Some(usac) => usac.decode(&self.filterbank, packet),
+            Some(usac) => usac.decode(packet),
             None => self.decode_block(&mut BitReader::new(packet)),
         }
     }
@@ -112,7 +113,7 @@ impl Decoder {
         if result.is_err() {
             // What is left from the block before does not fit to the one after.
             let history = self.config.profile == Profile::LongTerm;
-            self.overlaps.fill(Overlap::new(history));
+            self.overlaps.fill(Overlap::new(BLOCK, history));
             self.coupling_overlaps.clear();
             self.predictors.clear();
         }
@@ -129,7 +130,7 @@ impl Decoder {
     }
 
     fn decode_elements(&mut self, bits: &mut BitReader) -> Result<Frame> {
-        let bands = bands(self.config.rate_index);
+        let bands = bands(self.config.rate_index, BLOCK);
         let profile = self.config.profile;
         let mut channels = Slots::new(self.config.layout.as_ref());
         let mut couplings = Vec::new();
@@ -206,7 +207,7 @@ impl Decoder {
                             return Err(DecodeError::Invalid("the layout comes after the sound"));
                         }
                         let history = profile == Profile::LongTerm;
-                        self.overlaps = vec![Overlap::new(history); layout.channels()];
+                        self.overlaps = vec![Overlap::new(BLOCK, history); layout.channels()];
                         if let Some(extended) = &mut self.extended {
                             extended.highs.clear();
                         }
@@ -252,7 +253,7 @@ impl Decoder {
             let channel = &mut coupling.channel;
             if coupling.stage == Stage::Samples {
                 let history = self.config.profile == Profile::LongTerm;
-                let new = || Overlap::new(history);
+                let new = || Overlap::new(BLOCK, history);
                 let overlap = self.coupling_overlaps.entry(coupling.tag).or_insert_with(new);
                 add_earlier_sound(&self.filterbank, channel, overlap);
             }
@@ -372,7 +373,7 @@ impl Extended {
         Extended {
             core_rate,
             bands,
-            filters: Subbands::new(),
+            filters: Subbands::new(LOW_BANDS),
             space: Space::new(Form::DOUBLE),
             highs: BTreeMap::new(),
             stereo: stereo.then(|| (Parametric::new(), JoinHistory::new(bands))),
@@ -385,7 +386,7 @@ impl Extended {
 
     /// The state of an element with at least so many channels.
     fn element(&mut self, position: usize, channels: usize) -> &mut Highs {
-        let new = || Highs::new(channels, self.core_rate, self.bands, Form::DOUBLE);
+        let new = || Highs::new(channels, 2 * self.core_rate, self.bands, Form::DOUBLE);
         let highs = self.highs.entry(position).or_insert_with(new);
         if highs.channels() < channels {
             *highs = new();

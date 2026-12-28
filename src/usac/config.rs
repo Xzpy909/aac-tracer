@@ -7,14 +7,19 @@ use crate::config::SAMPLE_RATES;
 use crate::error::{DecodeError, Result};
 use crate::highs::bands::Header;
 use crate::highs::sound::Form;
+use crate::subbands::BANDS;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UsacConfig {
     /// The rate below the high frequencies.
     pub core_rate: u32,
-    /// How many times higher the rate of the output is. It is 1 if there are no high frequencies,
-    /// and otherwise 2 or 4.
-    pub ratio: usize,
+    /// The rate of the output.
+    pub rate: u32,
+    /// Samples per channel in a packet, below the high frequencies.
+    pub block: usize,
+    /// How many of the 64 subbands of the output the core has. All of them if there are no high
+    /// frequencies.
+    pub core_bands: usize,
     pub layout: Layout,
     /// The parts of every packet, in their order.
     pub parts: Vec<Part>,
@@ -84,14 +89,15 @@ impl UsacConfig {
                     .ok_or(DecodeError::Invalid("the sample rate is not known"))?
             }
         };
-        let ratio = match bits.bits(3)? {
-            1 => 1,
-            3 => 2,
-            4 => 4,
-            0 | 2 => return Err(DecodeError::Unsupported("xHE-AAC blocks with 768 samples")),
+        let (block, core_bands) = match bits.bits(3)? {
+            0 => (768, BANDS),
+            1 => (1024, BANDS),
+            2 => (768, 24),
+            3 => (1024, 32),
+            4 => (1024, 16),
             _ => return Err(DecodeError::Invalid("the block size is not known")),
         };
-        let core_rate = rate / ratio as u32;
+        let core_rate = (u64::from(rate) * core_bands as u64 / BANDS as u64) as u32;
         if core_rate == 0 {
             return Err(DecodeError::Invalid("the sample rate is 0"));
         }
@@ -100,7 +106,7 @@ impl UsacConfig {
         let count = read_long(bits, [4, 8, 16])? + 1;
         let mut parts = Vec::new();
         for _ in 0..count {
-            parts.push(read_part(bits, ratio > 1)?);
+            parts.push(read_part(bits, core_bands < BANDS)?);
         }
         let kinds: Vec<ElementKind> = parts
             .iter()
@@ -111,7 +117,7 @@ impl UsacConfig {
             .collect();
         // What can follow here, such as the loudness, is not needed.
         let layout = place(&kinds, &speakers)?;
-        Ok(UsacConfig { core_rate, ratio, layout, parts })
+        Ok(UsacConfig { core_rate, rate, block, core_bands, layout, parts })
     }
 }
 
@@ -124,7 +130,9 @@ impl UsacConfig {
             _ => false,
         };
         let stretched = self.parts.iter().any(stretched);
-        (self.ratio > 1).then_some(Form { per_step: self.ratio, stretched })
+        let per_step = if self.core_bands == 16 { 4 } else { 2 };
+        let form = Form { low_bands: self.core_bands, per_step, stretched };
+        (self.core_bands < BANDS).then_some(form)
     }
 }
 
@@ -252,7 +260,7 @@ mod tests {
         // byte of settings and usually 5 bytes, and a pair with noise.
         let part = "11 0011 0001 1 00000100 0 10101010 01 0 1";
         let found = settings(&format!("00011 001 00010 0001 {part} 0")).unwrap();
-        assert_eq!((found.core_rate, found.ratio), (48000, 1));
+        assert_eq!((found.core_rate, found.rate), (48000, 48000));
         assert_eq!(found.layout, Layout::from_number(2).unwrap());
         let parts = [
             Part::Extension { earlier: true, usual_size: 5, divided: false },
@@ -269,7 +277,7 @@ mod tests {
         let text =
             format!("{rate} 00000 00011 00010 00100 00101 0001 00 0 0 {highs} 01 0 0 {highs} 00 0");
         let found = settings(&text).unwrap();
-        assert_eq!((found.core_rate, found.ratio), (36000, 2));
+        assert_eq!((found.core_rate, found.rate), (36000, 72000));
         let speakers: Vec<_> = found.layout.elements.iter().map(|e| e.speakers).collect();
         let back = [Speaker::BackLeft, Speaker::BackRight];
         assert_eq!(speakers, [[Speaker::FrontCenter; 2], back]);

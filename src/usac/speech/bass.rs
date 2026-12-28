@@ -4,16 +4,14 @@ use super::pulses::STEP;
 use super::LONGEST;
 use crate::tables::speech::LOW_PASS;
 
-/// Steps in a packet.
-const STEPS: usize = crate::filterbank::BLOCK / STEP;
-/// The filter is this many steps behind.
-const LATE: usize = STEPS / 2 - 1;
 /// How many samples the low pass needs on each side.
 const REACH: usize = LOW_PASS.len() - 1;
 
 pub(super) struct Bass {
+    /// The filter is this many steps behind.
+    late: usize,
     /// The pitch of the last steps and of the ones in this packet, with how strong it is.
-    steps: [(usize, f32); LATE + STEPS],
+    steps: Vec<(usize, f32)>,
     /// The noise that was found in the last step, and before it what the low pass needs.
     noise: [f32; REACH + STEP],
     /// Whether the last packet used the filter.
@@ -24,13 +22,16 @@ pub(super) struct Bass {
 const SILENT: (usize, f32) = (STEP, 0.0);
 
 impl Bass {
-    pub fn new() -> Self {
-        Bass { steps: [SILENT; LATE + STEPS], noise: [0.0; REACH + STEP], was_on: false }
+    /// For packets with so many steps.
+    pub fn new(steps: usize) -> Self {
+        let late = steps / 2 - 1;
+        Bass { late, steps: vec![SILENT; late + steps], noise: [0.0; REACH + STEP], was_on: false }
     }
 
     pub fn next_packet(&mut self) {
-        self.steps.copy_within(STEPS.., 0);
-        self.steps[LATE..].fill(SILENT);
+        let last = self.steps.len() - self.late;
+        self.steps.copy_within(last.., 0);
+        self.steps[self.late..].fill(SILENT);
     }
 
     pub fn was_on(&self) -> bool {
@@ -39,19 +40,19 @@ impl Bass {
 
     /// Sets the pitch of a step in this packet.
     pub fn set(&mut self, step: usize, pitch: usize, strength: f32) {
-        self.steps[LATE + step] = (pitch, strength);
+        self.steps[self.late + step] = (pitch, strength);
     }
 
     /// The first steps after pulses keep their pitch.
     pub fn extend(&mut self, step: usize, count: usize) {
-        let last = self.steps[LATE + step - 1];
-        self.steps[LATE + step..][..count].fill(last);
+        let last = self.steps[self.late + step - 1];
+        self.steps[self.late + step..][..count].fill(last);
     }
 
     /// The last steps before pulses already get their pitch.
     pub fn extend_back(&mut self, step: usize, count: usize) {
-        let first = self.steps[LATE + step];
-        self.steps[LATE + step - count..][..count].fill(first);
+        let first = self.steps[self.late + step];
+        self.steps[self.late + step - count..][..count].fill(first);
     }
 
     /// Ends a packet. It can turn the filter off. When it does not start with pulses, the first steps
@@ -59,7 +60,7 @@ impl Bass {
     pub fn finish(&mut self, on: bool, starts_with_pulses: bool) {
         if !on {
             let keep = if self.was_on && !starts_with_pulses { 2 } else { 0 };
-            self.steps[LATE + keep..].iter_mut().for_each(|step| step.1 = 0.0);
+            self.steps[self.late + keep..].iter_mut().for_each(|step| step.1 = 0.0);
         }
         self.was_on = on;
     }

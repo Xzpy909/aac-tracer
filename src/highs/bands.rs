@@ -2,7 +2,7 @@
 
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
-use crate::subbands::BANDS;
+use crate::subbands::{BANDS, LOW_BANDS};
 use crate::tables::subbands::START_OFFSETS;
 
 /// The most noise bands there can be.
@@ -155,7 +155,7 @@ impl Bands {
 
         let fine = all[tuning.crossover..].to_vec();
         let (from, to) = (fine[0], fine[fine.len() - 1]);
-        if from > low_bands {
+        if from > if quarter { low_bands } else { LOW_BANDS } {
             return Err(WRONG);
         }
         // Two fine bands make a coarse one. If there is one left, it is the lowest.

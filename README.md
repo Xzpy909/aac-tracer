@@ -18,7 +18,7 @@ In development. What works:
   stereo)
 - AAC Main and AAC LTP, which predict from earlier blocks
 - xHE-AAC (USAC) for music and speech, with all kinds of high frequencies: also harmonic, shaped in
-  time, predicted, and with four times the sample rate of the core
+  time, predicted, and with 8/3 or four times the sample rate of the core
 - Stereo from one channel in xHE-AAC (MPEG Surround)
 - Reading `.aac` files (ADTS), and packets from containers such as MP4 and Matroska
 
@@ -35,9 +35,8 @@ to 3 times as long as music. Stereo from one channel takes 1.4 to 1.8 times as l
 with high frequencies, and files that can have harmonic ones take up to twice as long, even in
 packets that do not use them. A stereo decoder keeps 25 KB for AAC-LC and 90 KB for HE-AAC.
 
-xHE-AAC is not complete: files with blocks of 768 samples give an error that says so.
-
-The loudness that an xHE-AAC file can store is not used.
+In xHE-AAC, the loudness that a file can store is not used, and time warping is not supported. The
+latter is not allowed in the profile that files usually have.
 
 AAC SSR, LD and ELD, and blocks with 960 samples, are not supported. `.aac` files that say they
 are SSR are decoded as AAC-LC, because they usually are. Real SSR would sound wrong.
@@ -86,6 +85,8 @@ And these are the ones for stereo from one channel:
 - With 7 bands in groups of 5, FDK AAC mixes up where the groups start.
 - In about 1 of 13 streams with stored loudness in time, the sound differs for a short time where
   that starts. The reason is not known. Here it works as in libxaac.
+
+Blocks with 768 samples were compared with FDK AAC in the same way, with the same result.
 
 The new kinds of high frequencies were compared with FDK AAC too. In steady sounds, the difference is
 about 0.1 percent. In sounds that are sometimes very quiet, FDK AAC adds rounding noise to harmonic

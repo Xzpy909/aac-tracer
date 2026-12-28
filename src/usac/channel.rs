@@ -5,7 +5,7 @@ use super::speech::{Correction, Speech, Tools};
 use crate::bits::BitReader;
 use crate::channel::{quarter_power, read_change, Arrangement, GroupBand};
 use crate::error::{DecodeError, Result};
-use crate::filterbank::{Filterbank, Overlap, Sequence, Shape, BLOCK, SHORT};
+use crate::filterbank::{Filterbank, Overlap, Sequence, Shape, BLOCK};
 use crate::shaping::Shaping;
 use crate::tables::bands::Bands;
 
@@ -31,13 +31,13 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub fn new(side: usize) -> Self {
+    pub fn new(side: usize, block: usize) -> Self {
         State {
             sizes: Sizes::new(),
             // The format gives these numbers, so all decoders make the same noise.
             noise: [0x3039, 0x10932][side],
             sequence: Sequence::Long,
-            overlap: Overlap::new(false),
+            overlap: Overlap::new(block, false),
             speech: None,
             speaks: false,
         }
@@ -58,7 +58,7 @@ impl State {
     ) -> Result<Vec<f32>> {
         let speech = match &mut self.speech {
             Some(speech) => speech,
-            None => self.speech.insert(Box::new(Speech::new(rate)?)),
+            None => self.speech.insert(Box::new(Speech::new(rate, tools.parts)?)),
         };
         if !self.speaks {
             let short = self.sequence == Sequence::Short;
@@ -150,13 +150,17 @@ impl Channel {
         if independent || bits.flag()? {
             state.sizes.restart();
         }
-        let window = if arrangement.is_short() { SHORT } else { BLOCK };
+        let window = arrangement.window();
+        let block = if arrangement.is_short() { 8 * window } else { window };
         let mut numbers = [0; BLOCK];
-        for numbers in numbers.chunks_exact_mut(window) {
+        for numbers in numbers[..block].chunks_exact_mut(window) {
             state.sizes.read(bits, arrangement.start(arrangement.bands), numbers)?;
         }
         let correction = match bits.flag()? {
-            true => Some(Correction::read(bits, arrangement.is_short())?),
+            true => Some(Correction::read(
+                bits,
+                if arrangement.is_short() { window / 2 } else { window / 8 },
+            )?),
             false => None,
         };
 
@@ -195,7 +199,7 @@ impl Channel {
 
 /// The lowest bands never get noise.
 fn has_noise(arrangement: &Arrangement, band: &GroupBand) -> bool {
-    band.start() >= if arrangement.is_short() { 20 } else { 160 }
+    band.start() >= arrangement.window() * 5 / 32
 }
 
 /// Undoes the compression of large numbers: the power of 4/3.

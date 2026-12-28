@@ -255,7 +255,7 @@ mod tests {
     fn all_predicted_bands_have_a_predictor() {
         for rate in 0..12 {
             let Profile::Main { bands: count } = Profile::main(rate) else { unreachable!() };
-            assert!(usize::from(bands(rate).long[count - 1]) <= COEFFICIENTS);
+            assert!(usize::from(bands(rate, BLOCK).long[count - 1]) <= COEFFICIENTS);
         }
     }
 }

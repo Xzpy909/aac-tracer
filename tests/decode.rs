@@ -31,6 +31,8 @@ const USAC_SIDES_REST: &[u8] = include_bytes!("data/usac-sides-rest.m4a");
 const USAC_HARMONIC: &[u8] = include_bytes!("data/usac-harmonic.m4a");
 const USAC_PREDICTED: &[u8] = include_bytes!("data/usac-predicted.m4a");
 const USAC_FOUR_TIMES: &[u8] = include_bytes!("data/usac-four-times.m4a");
+const USAC_SMALL: &[u8] = include_bytes!("data/usac-small.m4a");
+const USAC_SMALL_HIGH: &[u8] = include_bytes!("data/usac-small-high.m4a");
 const SURROUND: &[u8] = include_bytes!("data/surround.m4a");
 
 fn decode_adts(file: &[u8]) -> Vec<Result<Vec<Frame>, DecodeError>> {
@@ -190,6 +192,17 @@ fn usac_with_new_high_frequencies() {
 }
 
 #[test]
+fn usac_with_small_blocks() {
+    // Both have music and speech.
+    check(USAC_SMALL, include_bytes!("data/usac-small.s16"));
+    let frame = &decode_mp4(USAC_SMALL)[0];
+    assert_eq!((frame.sample_rate(), frame.channels()[0].len()), (16000, 768));
+    check(USAC_SMALL_HIGH, include_bytes!("data/usac-small-high.s16"));
+    let frame = &decode_mp4(USAC_SMALL_HIGH)[0];
+    assert_eq!((frame.sample_rate(), frame.channels()[0].len()), (44100, 2048));
+}
+
+#[test]
 fn usac_goes_on_at_an_independent_packet() {
     let (config, packets) = mp4::read(USAC_CHANGE).unwrap();
     let whole = decode_mp4(USAC_CHANGE);
@@ -284,6 +297,8 @@ fn random_packets_do_not_panic() {
         USAC_HARMONIC,
         USAC_PREDICTED,
         USAC_FOUR_TIMES,
+        USAC_SMALL,
+        USAC_SMALL_HIGH,
     ];
     let files = files.map(|file| mp4::read(file).unwrap());
     for i in 0..files.len() * rounds() {
