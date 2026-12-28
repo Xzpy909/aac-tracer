@@ -39,6 +39,7 @@ mod filterbank;
 mod frame;
 mod highs;
 mod parametric;
+mod pieces;
 mod prediction;
 mod shaping;
 mod stereo;

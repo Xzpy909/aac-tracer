@@ -21,6 +21,11 @@ const USAC_CHANGE: &[u8] = include_bytes!("data/usac-change.m4a");
 const USAC_NOISE: &[u8] = include_bytes!("data/usac-noise.m4a");
 /// Both channels change between music and speech, each one at its own time.
 const USAC_SPEECH: &[u8] = include_bytes!("data/usac-speech.m4a");
+/// xHE-AAC with both sides made from one channel, in different forms. The last one has a second
+/// channel for the low frequencies.
+const USAC_SIDES: &[u8] = include_bytes!("data/usac-sides.m4a");
+const USAC_SIDES_SHAPE: &[u8] = include_bytes!("data/usac-sides-shape.m4a");
+const USAC_SIDES_REST: &[u8] = include_bytes!("data/usac-sides-rest.m4a");
 const SURROUND: &[u8] = include_bytes!("data/surround.m4a");
 
 fn decode_adts(file: &[u8]) -> Vec<Result<Vec<Frame>, DecodeError>> {
@@ -155,6 +160,18 @@ fn usac_with_speech() {
     check(USAC_SPEECH, include_bytes!("data/usac-speech.s16"));
 }
 
+/// FFmpeg does not have this either, so these files were made with this decoder too. The difference
+/// to FDK AAC was at most 1 percent of the sound, from the third packet on.
+#[test]
+fn usac_with_stereo_from_one_channel() {
+    check(USAC_SIDES, include_bytes!("data/usac-sides.s16"));
+    check(USAC_SIDES_SHAPE, include_bytes!("data/usac-sides-shape.s16"));
+    check(USAC_SIDES_REST, include_bytes!("data/usac-sides-rest.s16"));
+    let frame = &decode_mp4(USAC_SIDES)[0];
+    assert_eq!(frame.speakers(), [Speaker::FrontLeft, Speaker::FrontRight]);
+    assert_eq!((frame.sample_rate(), frame.channels()[1].len()), (44100, 2048));
+}
+
 #[test]
 fn usac_goes_on_at_an_independent_packet() {
     let (config, packets) = mp4::read(USAC_CHANGE).unwrap();
@@ -237,7 +254,17 @@ fn damaged_files_do_not_panic() {
 #[test]
 fn random_packets_do_not_panic() {
     let mut random = Random(2);
-    let files = [SURROUND, USAC, USAC_HIGH, USAC_CHANGE, USAC_NOISE, USAC_SPEECH];
+    let files = [
+        SURROUND,
+        USAC,
+        USAC_HIGH,
+        USAC_CHANGE,
+        USAC_NOISE,
+        USAC_SPEECH,
+        USAC_SIDES,
+        USAC_SIDES_SHAPE,
+        USAC_SIDES_REST,
+    ];
     let files = files.map(|file| mp4::read(file).unwrap());
     for i in 0..files.len() * rounds() {
         let (config, packets) = &files[i % files.len()];

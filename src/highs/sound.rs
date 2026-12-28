@@ -32,6 +32,11 @@ impl Space {
             columns: vec![Column::ZERO; COLUMNS + EXTRA],
         }
     }
+
+    /// The low subbands that a block adds. The end of the block before comes first.
+    pub fn new_low(&mut self) -> &mut [LowColumn] {
+        &mut self.low[BACK + EXTRA..]
+    }
 }
 
 /// What a channel keeps from one block to the next.
@@ -96,15 +101,8 @@ impl Channel {
         self.noise_position = 0;
     }
 
-    /// Splits the samples of a block into the columns of `space`, and adds the high frequencies.
-    /// Without a `side` there are none.
-    pub fn split(
-        &mut self,
-        filters: &Subbands,
-        samples: &[f32],
-        side: Option<(&Side, &Header, &Bands)>,
-        space: &mut Space,
-    ) {
+    /// Splits the samples of a block into subbands.
+    pub fn split(&mut self, filters: &Subbands, samples: &[f32], columns: &mut [LowColumn]) {
         let mut all = [0.0; BEFORE + BLOCK];
         all[..BEFORE].copy_from_slice(&self.samples);
         // The filters square the samples, so those of damaged files must not be too large.
@@ -113,11 +111,16 @@ impl Channel {
             *all = sample.clamp(-LOUDEST, LOUDEST);
         }
         self.samples.copy_from_slice(&all[BLOCK..]);
-        space.low[..BACK + EXTRA].copy_from_slice(&self.low);
         let parts = all.windows(BEFORE + LOW_BANDS).step_by(LOW_BANDS);
-        for (samples, column) in parts.zip(&mut space.low[BACK + EXTRA..]) {
+        for (samples, column) in parts.zip(columns) {
             filters.split(samples.try_into().unwrap(), column);
         }
+    }
+
+    /// Makes the columns of `space` from the new low subbands there, and adds the high
+    /// frequencies. Without a `side` there are none.
+    pub fn add_highs(&mut self, side: Option<(&Side, &Header, &Bands)>, space: &mut Space) {
+        space.low[..BACK + EXTRA].copy_from_slice(&self.low);
         self.low.copy_from_slice(&space.low[COLUMNS..]);
 
         space.columns[..EXTRA].copy_from_slice(&self.high);

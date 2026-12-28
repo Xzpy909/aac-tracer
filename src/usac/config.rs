@@ -1,5 +1,6 @@
 //! The settings of an xHE-AAC stream, a `UsacConfig`.
 
+use super::surround::Settings as Surround;
 use crate::bits::BitReader;
 use crate::channels::{Element, ElementKind, Layout, Speaker};
 use crate::config::SAMPLE_RATES;
@@ -25,6 +26,8 @@ pub(crate) enum Part {
         /// Whether noise takes the place of coefficients that are 0.
         noise: bool,
         highs: Option<Tools>,
+        /// How a pair is made from one channel, if it is.
+        surround: Option<Surround>,
     },
     /// Data that are not a part of the sound.
     Extension {
@@ -176,6 +179,7 @@ fn read_part(bits: &mut BitReader, doubled: bool) -> Result<Part> {
                 kind: ElementKind::LowFrequency,
                 noise: false,
                 highs: None,
+                surround: None,
             })
         }
         _ => {
@@ -191,15 +195,18 @@ fn read_part(bits: &mut BitReader, doubled: bool) -> Result<Part> {
         return Err(DecodeError::Unsupported("time warping"));
     }
     let noise = bits.flag()?;
-    let mut highs = None;
+    let (mut highs, mut surround) = (None, None);
     if doubled {
         let (stretched, shaped, predicted) = (bits.flag()?, bits.flag()?, bits.flag()?);
         highs = Some(Tools { stretched, shaped, predicted, header: Header::read_short(bits)? });
-        if kind == ElementKind::Pair && bits.bits(2)? != 0 {
-            return Err(DecodeError::Unsupported("the parametric stereo of xHE-AAC"));
+        if kind == ElementKind::Pair {
+            let form = bits.bits(2)?;
+            if form != 0 {
+                surround = Some(Surround::read(bits, form)?);
+            }
         }
     }
-    Ok(Part::Channels { kind, noise, highs })
+    Ok(Part::Channels { kind, noise, highs, surround })
 }
 
 #[cfg(test)]
@@ -234,7 +241,7 @@ mod tests {
         assert_eq!(found.layout, Layout::from_number(2).unwrap());
         let parts = [
             Part::Extension { earlier: true, usual_size: 5, divided: false },
-            Part::Channels { kind: ElementKind::Pair, noise: true, highs: None },
+            Part::Channels { kind: ElementKind::Pair, noise: true, highs: None, surround: None },
         ];
         assert_eq!(found.parts, parts);
     }

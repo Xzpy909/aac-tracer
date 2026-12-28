@@ -17,7 +17,8 @@ In development. What works:
 - HE-AAC version 1 and 2, with high frequencies (SBR) and stereo from one channel (parametric
   stereo)
 - AAC Main and AAC LTP, which predict from earlier blocks
-- xHE-AAC (USAC) for music and speech, with one or two times the sample rate of the core
+- xHE-AAC (USAC) for music and speech, with one or two times the sample rate of the core, and with
+  stereo from one channel (MPEG Surround)
 - Reading `.aac` files (ADTS), and packets from containers such as MP4 and Matroska
 
 The sound is the same as with FFmpeg in the AAC-LC and HE-AAC version 1 files of its test suite. The
@@ -29,11 +30,11 @@ uses 20 bands when a file has 34. The samples of files that have these differ mo
 
 On one core of a desktop computer, a second of stereo sound takes about 0.4 milliseconds in AAC-LC
 and 0.8 milliseconds in HE-AAC. xHE-AAC takes about 2.5 times as long as AAC-LC, and speech in it up
-to 3 times as long as music. A stereo decoder keeps 25 KB for AAC-LC and 90 KB for HE-AAC.
+to 3 times as long as music. Stereo from one channel takes 1.4 to 1.8 times as long as two channels
+with high frequencies. A stereo decoder keeps 25 KB for AAC-LC and 90 KB for HE-AAC.
 
 xHE-AAC is not complete. Packets that need one of these give an error that says so:
 
-- stereo from one channel (MPEG Surround)
 - the new kinds of high frequencies: harmonic, shaped in time, predicted, or with four times the
   sample rate
 - blocks with 768 samples
@@ -64,10 +65,10 @@ main exceptions, where FFmpeg does not do what the format says:
   only fades in then.
 - Channels for low frequencies (LFE) are read with two bits too many.
 
-FFmpeg does not have the speech part, so it was compared with FDK AAC 2.0.2 on random streams. In
-about 99 percent of the short pieces that were compared, the difference is below 2 percent of the
-sound. It looks like rounding, because FDK AAC calculates with integers. There are three known
-exceptions:
+FFmpeg does not have the speech part and stereo from one channel, so they were compared with FDK AAC
+2.0.2 on random streams. In about 99 percent of the short pieces that were compared, the difference
+is below 2 percent of the sound. It looks like rounding, because FDK AAC calculates with integers.
+These are the known exceptions for music and speech:
 
 - FDK AAC keeps the window shape of the last music block in blocks of speech with a spectrum. Here
   it is always a sine, as in libxaac. This only matters if that music block has the other shape.
@@ -75,6 +76,18 @@ exceptions:
   right, even when the file asks for the other order.
 - After speech with pulses, a music block should have a correction. Without one, FDK AAC makes
   another transition.
+
+And these are the ones for stereo from one channel:
+
+- With a second channel for low frequencies, FDK AAC turns the phase of the second band in the wrong
+  direction, unless the stream has 20 or 28 bands. If the sides also have a shape in time, all of
+  its sound is 8 times too quiet.
+- Phases can be calculated from those before and after them. FDK AAC gets other ones if these are
+  stored as differences.
+- The loudness of the sides in time can be stored in two precisions. FDK AAC always takes the first.
+- With 7 bands in groups of 5, FDK AAC mixes up where the groups start.
+- In about 1 of 13 streams with stored loudness in time, the sound differs for a short time where
+  that starts. The reason is not known. Here it works as in libxaac.
 
 ## Use
 
@@ -107,8 +120,8 @@ cargo run --release --example aacdec -- input.m4a output.wav
 
 The decoder is new code. How the format works was learned from the AAC decoder that PacketVideo
 made for Android. The tables in `src/tables` are taken from it. For xHE-AAC, the source was libxaac,
-which Ittiam Systems made for Android. The tables in `src/tables/usac.rs` and
-`src/tables/speech.rs` are from there.
+which Ittiam Systems made for Android. The tables in `src/tables/usac.rs`,
+`src/tables/speech.rs` and `src/tables/surround.rs` are from there.
 
 ## License
 
@@ -116,5 +129,6 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT), at your option.
 
 The files in `src/tables` are an exception. They are licensed under the Apache License, Version 2.0
-only. `usac.rs` and `speech.rs` are Copyright (C) 2018 The Android Open Source Project, and were
-originally developed by Ittiam Systems. The others are Copyright (C) 1998-2009 PacketVideo.
+only. `usac.rs`, `speech.rs` and `surround.rs` are Copyright (C) 2018 The Android Open Source
+Project, and were originally developed by Ittiam Systems. The others are Copyright (C) 1998-2009
+PacketVideo.
