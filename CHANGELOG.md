@@ -2,7 +2,7 @@
 
 The versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 1.0.1
 
 - A `NOTICE` file has the copyright and credits the sources of the tables. The license is the same.
 
