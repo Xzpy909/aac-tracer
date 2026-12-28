@@ -5,6 +5,7 @@
 //! the rate, and then there is one for every 16 or 24 samples of it.
 
 use crate::filterbank::{cosine_transform, Complex, Cosines, Transform, Values};
+use crate::tables::low_delay;
 use crate::tables::subbands::WINDOW;
 use std::f64::consts::PI;
 
@@ -28,8 +29,9 @@ pub(crate) struct Subbands {
     join_windows: [Vec<f32>; 2],
     small: Transform<LOW_BANDS, { LOW_BANDS / 2 }>,
     large: Transform<BANDS, { BANDS / 2 }>,
-    /// Moves the phase of each band of an output with the same rate.
-    late: LowColumn,
+    /// Moves the phase of each band of an output with 32 and 64 bands. The usual filter for 64 bands
+    /// does not need it.
+    turns: [Option<Column>; 2],
 }
 
 /// What the filter for an input needs.
@@ -63,6 +65,13 @@ fn turn(k: usize, bands: usize, samples: f64, scale: f64) -> Complex {
     Complex::from_angle(-PI / bands as f64 * samples * (k as f64 + 0.5), scale)
 }
 
+/// The factors that move each of so many bands by so many samples.
+fn turns(bands: usize, samples: f64) -> Column {
+    let mut turns = Column::ZERO;
+    (0..bands).for_each(|k| turns.set(k, turn(k, bands, samples, 1.0)));
+    turns
+}
+
 /// The window with its signs, for a filter with any number of bands.
 pub(crate) fn window(bands: usize) -> Vec<f32> {
     let value = |i: usize| f64::from(WINDOW[i.min(640 - i)]);
@@ -76,11 +85,19 @@ pub(crate) fn window(bands: usize) -> Vec<f32> {
     values.collect()
 }
 
+/// The same for the filters of AAC ELD, with 32 or 64 bands. Most of the window is close to its
+/// newest sample.
+fn low_delay_window(bands: usize) -> Vec<f32> {
+    let step = BANDS / bands;
+    low_delay::SUBBANDS
+        .chunks_exact(step)
+        .map(|all| all.iter().sum::<f32>() / step as f32)
+        .collect()
+}
+
 impl Splitter {
-    fn new(bands: usize) -> Self {
-        // The filter is late by a half and a quarter of a sample. With less bands, the quarter gets
-        // smaller.
-        let samples = 0.5 + bands as f64 / 128.0;
+    /// `samples` is how late the filter is.
+    fn new(bands: usize, mut window: Vec<f32>, samples: f64) -> Self {
         let mut twist = [LowColumn::ZERO; 2];
         // The scale makes up for the one of the transform, and for a shorter window.
         for k in 0..bands {
@@ -90,7 +107,6 @@ impl Splitter {
             let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
             twist[1].set(k, Complex { re: -im * sign, im: re * sign });
         }
-        let mut window = window(bands);
         window.reverse();
         Splitter { bands, window, transform: cosine_transform(bands), twist }
     }
@@ -129,16 +145,29 @@ impl Splitter {
 impl Subbands {
     /// `low_bands` is for the input: 32, 24 or 16.
     pub fn new(low_bands: usize) -> Self {
-        let mut late = LowColumn::ZERO;
-        for k in 0..LOW_BANDS {
-            late.set(k, turn(k, LOW_BANDS, 0.25, 1.0));
-        }
+        // The filter is late by a half and a quarter of a sample. With less bands, the quarter gets
+        // smaller.
+        let samples = 0.5 + low_bands as f64 / 128.0;
         Subbands {
-            splitter: Splitter::new(low_bands),
+            splitter: Splitter::new(low_bands, window(low_bands), samples),
             join_windows: [window(LOW_BANDS), window(BANDS)],
             small: Transform::new(),
             large: Transform::new(),
-            late,
+            // With half the samples, the filter for the output is a quarter of a sample early.
+            turns: [Some(turns(LOW_BANDS, 0.25)), None],
+        }
+    }
+
+    /// The filters of AAC ELD, for an input with 32 bands.
+    pub fn low_delay() -> Self {
+        // The phases fit to where the window is loud.
+        let late = |bands: usize| 1.5 * bands as f64;
+        Subbands {
+            splitter: Splitter::new(LOW_BANDS, low_delay_window(LOW_BANDS), late(LOW_BANDS)),
+            join_windows: [low_delay_window(LOW_BANDS), low_delay_window(BANDS)],
+            small: Transform::new(),
+            large: Transform::new(),
+            turns: [LOW_BANDS, BANDS].map(|bands| Some(turns(bands, -late(bands)))),
         }
     }
 
@@ -155,17 +184,23 @@ impl Subbands {
     /// Makes 64 samples from a sample of each band, or 32 when only the lower half is used. They
     /// are from -1 to 1.
     pub fn join(&self, history: &mut JoinHistory, column: &Column, samples: &mut [f32]) {
-        if samples.len() == BANDS {
-            join(&self.large, &self.join_windows[1], history, &column.re, &column.im, samples);
-        } else {
-            // With half the samples, the filter is a quarter of a sample early.
-            let mut turned = LowColumn::ZERO;
-            for k in 0..LOW_BANDS {
-                let (re, im) = (self.late.re[k], self.late.im[k]);
+        let large = samples.len() == BANDS;
+        let mut turned = Column::ZERO;
+        let mut column = column;
+        if let Some(turns) = &self.turns[usize::from(large)] {
+            for k in 0..samples.len() {
+                let (re, im) = (turns.re[k], turns.im[k]);
                 turned.re[k] = column.re[k] * re - column.im[k] * im;
                 turned.im[k] = column.re[k] * im + column.im[k] * re;
             }
-            join(&self.small, &self.join_windows[0], history, &turned.re, &turned.im, samples);
+            column = &turned;
+        }
+        let window = &self.join_windows[usize::from(large)];
+        if large {
+            join(&self.large, window, history, &column.re, &column.im, samples);
+        } else {
+            let half = |values: &[f32; BANDS]| std::array::from_fn(|k| values[k]);
+            join(&self.small, window, history, &half(&column.re), &half(&column.im), samples);
         }
     }
 }
@@ -214,8 +249,8 @@ mod tests {
     use super::*;
 
     /// A tone goes through both filters.
-    fn through(low_bands: usize, bands: usize) {
-        let filters = Subbands::new(low_bands);
+    fn through(filters: &Subbands, bands: usize) {
+        let low_bands = filters.splitter.bands;
         let mut after = JoinHistory::new(bands);
         let step = 0.3;
         let input: Vec<f32> = (0..3488).map(|i| (i as f32 * step).sin() * 1000.0).collect();
@@ -252,9 +287,11 @@ mod tests {
 
     #[test]
     fn split_and_join_keep_the_sound() {
-        through(LOW_BANDS, BANDS);
-        through(LOW_BANDS, LOW_BANDS);
-        through(24, BANDS);
-        through(16, BANDS);
+        through(&Subbands::new(LOW_BANDS), BANDS);
+        through(&Subbands::new(LOW_BANDS), LOW_BANDS);
+        through(&Subbands::new(24), BANDS);
+        through(&Subbands::new(16), BANDS);
+        through(&Subbands::low_delay(), BANDS);
+        through(&Subbands::low_delay(), LOW_BANDS);
     }
 }

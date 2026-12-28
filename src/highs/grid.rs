@@ -3,7 +3,7 @@
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
 
-/// Time steps in a block. Each has two samples of every subband.
+/// Time steps in a block, if it is not one of AAC ELD.
 pub(crate) const STEPS: usize = 16;
 
 /// The most envelopes there can be in a block.
@@ -23,8 +23,8 @@ pub(crate) struct Grid {
     pub noise_borders: Vec<usize>,
     /// The envelope that starts with a sudden sound. It can also be the first one of the next block.
     pub attack: Option<usize>,
-    /// The simplest grid always has fine steps for the levels.
-    pub plain: bool,
+    /// Whether the levels have steps of 3 dB, if this does not depend on the header.
+    pub coarse: Option<bool>,
 }
 
 const WRONG: DecodeError = DecodeError::Invalid("the envelopes are wrong");
@@ -44,7 +44,9 @@ impl Grid {
             if count > 1 {
                 noise_borders.insert(1, STEPS / 2);
             }
-            return Ok(Grid { borders, fine, noise_borders, attack: None, plain: count == 1 });
+            // The simplest grid always has fine steps for the levels.
+            let coarse = (count == 1).then_some(false);
+            return Ok(Grid { borders, fine, noise_borders, attack: None, coarse });
         }
 
         let (free_start, free_end) = (class & 2 != 0, class & 1 != 0);
@@ -94,7 +96,42 @@ impl Grid {
             }
             noise_borders.insert(1, borders[middle]);
         }
-        Ok(Grid { borders, fine, noise_borders, attack, plain: false })
+        Ok(Grid { borders, fine, noise_borders, attack, coarse: None })
+    }
+
+    /// Reads the grid of a block of AAC ELD, which has 16 or 15 time steps. It never goes on in the
+    /// next block.
+    pub fn read_low_delay(bits: &mut BitReader, steps: usize) -> Result<Self> {
+        if bits.flag()? {
+            // There is a sudden sound. The parts depend on where it is.
+            let start = bits.size(4)?;
+            if start >= steps {
+                return Err(WRONG);
+            }
+            let (mut borders, attack) = match start {
+                0 | 1 => (vec![0, start + 4], 0),
+                _ if start + 5 < steps => (vec![0, start, start + 4], 1),
+                _ => (vec![0, start], 1),
+            };
+            borders.push(steps);
+            let noise_borders = vec![0, borders[1], steps];
+            let fine = (1..borders.len()).map(|_| bits.flag()).collect::<Result<_>>()?;
+            return Ok(Grid { borders, fine, noise_borders, attack: Some(attack), coarse: None });
+        }
+        let count = 1 << bits.bits(2)?;
+        if count > ENVELOPES {
+            return Err(WRONG);
+        }
+        let coarse = if count == 1 { Some(bits.flag()?) } else { None };
+        // The last one can be shorter.
+        let length = steps.div_ceil(count);
+        let borders: Vec<usize> = (0..=count).map(|i| (i * length).min(steps)).collect();
+        let fine = vec![bits.flag()?; count];
+        let mut noise_borders = vec![0, steps];
+        if count > 1 {
+            noise_borders.insert(1, borders[count / 2]);
+        }
+        Ok(Grid { borders, fine, noise_borders, attack: None, coarse })
     }
 
     /// Reads the grid for predicted levels. They have a value for each time step, so this is only for
@@ -113,12 +150,12 @@ impl Grid {
             borders.insert(1, middle);
         }
         let fine = vec![false; borders.len() - 1];
-        Ok(Grid { noise_borders: borders.clone(), borders, fine, attack: None, plain: false })
+        Ok(Grid { noise_borders: borders.clone(), borders, fine, attack: None, coarse: None })
     }
 
     /// How far the block goes on in the next one, in time steps.
     pub fn late(&self) -> usize {
-        self.borders[self.borders.len() - 1] - STEPS
+        self.borders[self.borders.len() - 1].saturating_sub(STEPS)
     }
 
     pub fn envelopes(&self) -> usize {
@@ -161,6 +198,23 @@ mod tests {
                     assert!(borders[0] < 4 && borders[borders.len() - 1] < STEPS + 4);
                 }
                 assert!(grid.attack.is_none_or(|attack| attack <= grid.envelopes()));
+            }
+        }
+    }
+
+    #[test]
+    fn every_grid_with_low_delay_is_in_order() {
+        for steps in [15, 16] {
+            for data in 0..=255u8 {
+                let Ok(grid) = Grid::read_low_delay(&mut BitReader::new(&[data, 0]), steps) else {
+                    continue;
+                };
+                assert_eq!(grid.borders.len(), grid.envelopes() + 1);
+                for borders in [&grid.borders, &grid.noise_borders] {
+                    assert!(borders.windows(2).all(|pair| pair[0] < pair[1]));
+                    assert_eq!((borders[0], borders[borders.len() - 1]), (0, steps));
+                }
+                assert!(grid.attack.is_none_or(|attack| attack < grid.envelopes()));
             }
         }
     }

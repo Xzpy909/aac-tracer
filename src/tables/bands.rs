@@ -1,8 +1,13 @@
 //! The bands of the spectrum. All coefficients in a band have the same scale factor.
 //!
-//! The tables are taken from the AAC decoder by PacketVideo:
+//! The tables are taken from the AAC decoder by PacketVideo, and those for blocks of 512 and 480
+//! samples from libxaac:
 //!
 //! Copyright (C) 1998-2009 PacketVideo
+//!
+//! Copyright (C) 2018 The Android Open Source Project
+//!
+//! Originally developed and contributed by Ittiam Systems Pvt. Ltd, Bangalore
 //!
 //! Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
 //! in compliance with the License. You may obtain a copy of the License at
@@ -24,10 +29,15 @@ pub(crate) struct Bands {
     pub filter_limits: [usize; 2],
 }
 
-/// The bands for a sample rate, given by its number in the stream, and for blocks with 1024 or 768
+/// The bands for a sample rate, given by its number in the stream, and for blocks with so many
 /// samples.
 pub(crate) fn bands(rate_index: usize, block: usize) -> &'static Bands {
-    let list = if block == 768 { &SMALL_BANDS } else { &BANDS };
+    let list = match block {
+        768 => &SMALL_BANDS,
+        512 => &BANDS_512,
+        480 => &BANDS_480,
+        _ => &BANDS,
+    };
     &list[rate_index.min(list.len() - 1)]
 }
 
@@ -64,6 +74,38 @@ static SMALL_BANDS: [Bands; 12] = [
     entry(&SMALL_LONG_16, &SMALL_SHORT_16, [39, 14]),
     entry(&SMALL_LONG_16, &SMALL_SHORT_16, [39, 14]),
     entry(&SMALL_LONG_8, &SMALL_SHORT_8, [37, 14]),
+];
+
+/// The same for AAC LD and AAC ELD, with blocks of 512 samples. They have no short windows.
+static BANDS_512: [Bands; 12] = [
+    entry(&LONG_512_48, &[], [31, 0]),
+    entry(&LONG_512_48, &[], [31, 0]),
+    entry(&LONG_512_48, &[], [31, 0]),
+    entry(&LONG_512_48, &[], [31, 0]),
+    entry(&LONG_512_48, &[], [32, 0]),
+    entry(&LONG_512_32, &[], [37, 0]),
+    entry(&LONG_512_24, &[], [31, 0]),
+    entry(&LONG_512_24, &[], [31, 0]),
+    entry(&LONG_512_24, &[], [31, 0]),
+    entry(&LONG_512_24, &[], [31, 0]),
+    entry(&LONG_512_24, &[], [31, 0]),
+    entry(&LONG_512_24, &[], [31, 0]),
+];
+
+/// The same with blocks of 480 samples.
+static BANDS_480: [Bands; 12] = [
+    entry(&LONG_480_48, &[], [31, 0]),
+    entry(&LONG_480_48, &[], [31, 0]),
+    entry(&LONG_480_48, &[], [31, 0]),
+    entry(&LONG_480_48, &[], [31, 0]),
+    entry(&LONG_480_48, &[], [32, 0]),
+    entry(&LONG_480_32, &[], [37, 0]),
+    entry(&LONG_480_24, &[], [30, 0]),
+    entry(&LONG_480_24, &[], [30, 0]),
+    entry(&LONG_480_24, &[], [30, 0]),
+    entry(&LONG_480_24, &[], [30, 0]),
+    entry(&LONG_480_24, &[], [30, 0]),
+    entry(&LONG_480_24, &[], [30, 0]),
 ];
 
 /// The first bands of a list, up to `end`.
@@ -140,3 +182,28 @@ const LONG_8: [u16; 40] = [
 ];
 
 const SHORT_8: [u16; 15] = [4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 60, 72, 88, 108, 128];
+
+const LONG_512_48: [u16; 36] = [
+    4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 68, 76, 84, 92, 100, 112, 124, 136,
+    148, 164, 184, 208, 236, 268, 300, 332, 364, 396, 428, 460, 512,
+];
+const LONG_512_32: [u16; 37] = [
+    4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144,
+    160, 176, 192, 212, 236, 260, 288, 320, 352, 384, 416, 448, 480, 512,
+];
+const LONG_512_24: [u16; 31] = [
+    4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 52, 60, 68, 80, 92, 104, 120, 140, 164, 192, 224,
+    256, 288, 320, 352, 384, 416, 448, 480, 512,
+];
+const LONG_480_48: [u16; 35] = [
+    4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144,
+    156, 172, 188, 212, 240, 272, 304, 336, 368, 400, 432, 480,
+];
+const LONG_480_32: [u16; 37] = [
+    4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 88, 96, 104, 112, 124,
+    136, 148, 164, 180, 200, 224, 256, 288, 320, 352, 384, 416, 448, 480,
+];
+const LONG_480_24: [u16; 30] = [
+    4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 52, 60, 68, 80, 92, 104, 120, 140, 164, 192, 224,
+    256, 288, 320, 352, 384, 416, 448, 480,
+];

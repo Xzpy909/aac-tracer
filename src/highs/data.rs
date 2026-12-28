@@ -71,6 +71,15 @@ struct Directions {
 /// The balance of a pair is stored with an offset, so that it is never below 0.
 const CENTER: i32 = 12;
 
+/// How the data are stored.
+#[derive(Clone, Copy)]
+pub(crate) enum Flavor {
+    Plain,
+    /// The one of AAC ELD. The blocks have so many time steps.
+    LowDelay(usize),
+    Usac(UsacForm),
+}
+
 /// What is different in xHE-AAC.
 #[derive(Clone, Copy)]
 pub(crate) struct UsacForm {
@@ -90,8 +99,13 @@ pub(crate) fn read_sides(
     header: &Header,
     bands: &Bands,
     previous: &mut [Previous],
-    usac: Option<UsacForm>,
+    flavor: Flavor,
 ) -> Result<Vec<Side>> {
+    let usac = if let Flavor::Usac(form) = flavor { Some(form) } else { None };
+    let read_grid = |bits: &mut BitReader| match flavor {
+        Flavor::LowDelay(steps) => Grid::read_low_delay(bits, steps),
+        _ => Grid::read(bits, usac.is_some()),
+    };
     let pair = previous.len() == 2;
     if usac.is_none() && bits.flag()? {
         bits.skip(4 * previous.len())?;
@@ -108,12 +122,12 @@ pub(crate) fn read_sides(
     let mut grids = vec![if prediction > 0 {
         Grid::read_predicted(bits, previous[0].late)?
     } else {
-        Grid::read(bits, usac.is_some())?
+        read_grid(bits)?
     }];
     if shared {
         grids.push(grids[0].clone());
     } else if pair {
-        grids.push(Grid::read(bits, usac.is_some())?);
+        grids.push(read_grid(bits)?);
     }
     previous.iter_mut().zip(&grids).for_each(|(previous, grid)| previous.late = grid.late());
     let mut directions = Vec::new();
@@ -140,7 +154,7 @@ pub(crate) fn read_sides(
     let mut numbers: Vec<Numbers> = grids
         .iter()
         .map(|grid| Numbers {
-            coarse: header.coarse && !grid.plain,
+            coarse: grid.coarse.unwrap_or(header.coarse),
             levels: Vec::new(),
             shapes: vec![0; grid.envelopes()],
             noise: Vec::new(),

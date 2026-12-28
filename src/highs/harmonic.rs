@@ -447,7 +447,7 @@ mod tests {
     /// The strongest frequency in each range that the harmonics of a tone have, in thousandths of the
     /// core's sample rate.
     fn strongest(tone: f64, ranges: [Range<u32>; 3]) -> [u32; 3] {
-        let form = Form { low_bands: 32, per_step: 2, stretched: true };
+        let form = Form { stretched: true, ..Form::DOUBLE };
         // From number 5 to number 9, with narrow bands
         let mut bits = BitReader::new(&[0b0101_1001, 0b1001_1100]);
         let header = Header::read_short(&mut bits).unwrap();

@@ -15,7 +15,7 @@ use crate::error::{DecodeError, Result};
 use crate::subbands::{Column, Subbands};
 use crate::usac::Tools;
 use bands::{Bands, Header};
-use data::{read_sides, Previous, Side, UsacForm};
+use data::{read_sides, Flavor, Previous, Side, UsacForm};
 use sound::{Channel, Form, Space};
 
 /// The high frequencies of a single channel or a pair.
@@ -53,11 +53,10 @@ impl Highs {
     /// Without a header there is nothing to read yet, and there are only low frequencies.
     pub fn read<'a>(
         &mut self,
-        mut bits: BitReader<'a>,
+        bits: &mut BitReader<'a>,
         channels: usize,
         checksum: bool,
     ) -> Result<Option<BitReader<'a>>> {
-        let bits = &mut bits;
         self.clear();
         if checksum {
             bits.skip(10)?;
@@ -68,17 +67,26 @@ impl Highs {
         let Some((header, bands)) = &self.header else {
             return Ok(None);
         };
+        let flavor = match self.form.low_delay() {
+            true => Flavor::LowDelay(self.form.steps),
+            false => Flavor::Plain,
+        };
         let mut previous = self.previous.clone();
-        self.sides = read_sides(bits, header, bands, &mut previous[..channels], None)?;
+        self.sides = read_sides(bits, header, bands, &mut previous[..channels], flavor)?;
         self.previous = previous;
 
         const PARAMETRIC_STEREO: u32 = 2;
         if bits.flag()? {
-            if bits.bits(4)? == 15 {
-                bits.skip(8)?;
+            let mut size = bits.size(4)?;
+            if size == 15 {
+                size += bits.size(8)?;
             }
-            if bits.bits(2)? == PARAMETRIC_STEREO {
-                return Ok(Some(bits.clone()));
+            let mut content = bits.clone();
+            let complete = bits.skip(8 * size);
+            if self.form.low_delay() {
+                complete?;
+            } else if content.bits(2)? == PARAMETRIC_STEREO {
+                return Ok(Some(content));
             }
         }
         Ok(None)
@@ -115,17 +123,18 @@ impl Highs {
         (header.coarse, header.tuning.crossover, header.flat) = (coarse, crossover, flat);
         self.change_header(header)?;
         let (header, bands) = self.header.as_ref().expect("the header was just set");
-        let form = UsacForm {
+        let flavor = Flavor::Usac(UsacForm {
             independent,
             stretched: tools.stretched,
             shaped: tools.shaped,
             predicted: self.predicted,
-        };
-        self.sides = read_sides(bits, header, bands, &mut self.previous[..channels], Some(form))?;
+        });
+        self.sides = read_sides(bits, header, bands, &mut self.previous[..channels], flavor)?;
         Ok(())
     }
 
-    fn change_header(&mut self, header: Header) -> Result<()> {
+    /// Uses a header that comes from the settings of the stream, or from a packet.
+    pub fn change_header(&mut self, header: Header) -> Result<()> {
         if self.header.as_ref().map(|old| old.0) != Some(header) {
             let restart = self.header.as_ref().map(|old| old.0.tuning) != Some(header.tuning);
             self.header = None;

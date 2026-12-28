@@ -20,6 +20,8 @@ In development. What works:
 - xHE-AAC (USAC) for music and speech, with all kinds of high frequencies: also harmonic, shaped in
   time, predicted, and with 8/3 or four times the sample rate of the core
 - Stereo from one channel in xHE-AAC (MPEG Surround)
+- AAC LD and AAC ELD, which have a low delay for calls, with 512 or 480 samples in a block. AAC ELD
+  can have high frequencies
 - Reading `.aac` files (ADTS), and packets from containers such as MP4 and Matroska
 
 The sound is the same as with FFmpeg in the AAC-LC and HE-AAC version 1 files of its test suite. The
@@ -38,8 +40,12 @@ packets that do not use them. A stereo decoder keeps 25 KB for AAC-LC and 90 KB 
 In xHE-AAC, the loudness that a file can store is not used, and time warping is not supported. The
 latter is not allowed in the profile that files usually have.
 
-AAC SSR, LD and ELD, and blocks with 960 samples, are not supported. `.aac` files that say they
-are SSR are decoded as AAC-LC, because they usually are. Real SSR would sound wrong.
+AAC SSR and blocks with 960 samples are not supported. AAC LD and ELD cannot have the extra
+protection against errors that the format allows. AAC ELD can store more channels as MPEG Surround,
+and then only the channels below that are decoded.
+
+`.aac` files that say they are SSR are decoded as AAC-LC, because they usually are. Real SSR would
+sound wrong.
 
 After a damaged packet, the next one only fades in, like the first one of a file. xHE-AAC goes on at
 the next packet that does not depend on the ones before.
@@ -103,6 +109,19 @@ ones. These are the other exceptions:
 - Predicted levels can go on into the next packet. If that one has none, the sound has a short gap,
   as in FDK AAC.
 
+AAC LD and ELD were compared with FDK AAC, and the predictions of AAC LD, which FDK AAC does not
+have, with FAAD2. The difference is 1 at most when the samples are rounded to 16 bits, except for
+random noise. With random high frequencies it can be a little more, mostly where they come from very
+quiet low ones. These are the exceptions:
+
+- FDK AAC usually makes the high frequencies in a faster way, which is less exact. The comparison is
+  with its other way (`AAC_QMF_LOWPOWER` set to 0).
+- When a packet changes the bands of the high frequencies, FDK AAC forgets a part of the sound
+  before. This can change that packet a little.
+- If the channels of a pair have the same arrangement, FAAD2 leaves out the prediction of the right
+  one.
+- FAAD2 is not exact for predictions with 480 samples, so only the transform for them was tested.
+
 ## Use
 
 ```rust
@@ -133,9 +152,11 @@ cargo run --release --example aacdec -- input.m4a output.wav
 ## Origin
 
 The decoder is new code. How the format works was learned from the AAC decoder that PacketVideo
-made for Android. The tables in `src/tables` are taken from it. For xHE-AAC, the source was libxaac,
-which Ittiam Systems made for Android. The tables in `src/tables/usac.rs`,
-`src/tables/speech.rs`, `src/tables/surround.rs` and `src/tables/levels.rs` are from there.
+made for Android. The tables in `src/tables` are taken from it. For xHE-AAC, AAC LD and AAC ELD, the
+source was libxaac, which Ittiam Systems made for Android. The tables in `src/tables/usac.rs`,
+`src/tables/speech.rs`, `src/tables/surround.rs`, `src/tables/levels.rs` and
+`src/tables/low_delay.rs` are from there, and so are the bands for AAC LD and ELD in
+`src/tables/bands.rs`.
 
 ## License
 
@@ -143,6 +164,6 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT), at your option.
 
 The files in `src/tables` are an exception. They are licensed under the Apache License, Version 2.0
-only. `usac.rs`, `speech.rs` and `surround.rs` are Copyright (C) 2018 The Android Open Source
-Project, and were originally developed by Ittiam Systems. The others are Copyright (C) 1998-2009
-PacketVideo.
+only. `usac.rs`, `speech.rs`, `surround.rs`, `levels.rs`, `low_delay.rs` and a part of `bands.rs`
+are Copyright (C) 2018 The Android Open Source Project, and were originally developed by Ittiam
+Systems. The others are Copyright (C) 1998-2009 PacketVideo.

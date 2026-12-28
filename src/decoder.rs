@@ -15,7 +15,7 @@ use crate::parametric::Parametric;
 use crate::prediction::{add_bands, Prediction, Predictor, Profile};
 use crate::stereo::{add_noise, join, read_mask, split_middle, Noise};
 use crate::subbands::{JoinHistory, Subbands, BANDS, LOW_BANDS};
-use crate::tables::bands::bands;
+use crate::tables::bands::{bands, Bands};
 use crate::usac::Usac;
 use std::collections::BTreeMap;
 
@@ -43,19 +43,28 @@ impl Decoder {
     /// [`AdtsPacket::config`].
     pub fn new(config: AudioConfig) -> Self {
         let channels = config.layout.as_ref().map_or(0, Layout::channels);
+        let bands = |doubled| if doubled { BANDS } else { LOW_BANDS };
         let extended = match config.highs {
             HighsConfig::Present { doubled, stereo } => {
-                let bands = if doubled { BANDS } else { LOW_BANDS };
-                Some(Extended::new(config.sample_rate, bands, stereo))
+                Some(Extended::new(config.sample_rate, bands(doubled), stereo, Form::DOUBLE))
+            }
+            HighsConfig::LowDelay { doubled, .. } => {
+                let form = Form::for_low_delay(config.block);
+                Some(Extended::new(config.sample_rate, bands(doubled), false, form))
             }
             _ => None,
+        };
+        let filterbank = match config.profile {
+            Profile::LowDelay => Filterbank::low_delay(config.block, false),
+            Profile::EnhancedLowDelay => Filterbank::low_delay(config.block, true),
+            _ => Filterbank::new(BLOCK),
         };
         Decoder {
             extended,
             layout_in_packets: config.layout.is_none(),
-            filterbank: Filterbank::new(BLOCK),
             noise: Noise::new(),
-            overlaps: vec![Overlap::new(BLOCK, config.profile == Profile::LongTerm); channels],
+            overlaps: vec![filterbank.overlap(config.profile.history()); channels],
+            filterbank,
             coupling_overlaps: BTreeMap::new(),
             predictors: BTreeMap::new(),
             usac: config.usac.as_ref().map(|usac| Usac::new(usac.clone())),
@@ -65,7 +74,8 @@ impl Decoder {
 
     /// Decodes a packet from a container such as MP4 or Matroska. It gives 1024 samples for each
     /// channel, or 2048 samples with twice the sample rate for HE-AAC. In xHE-AAC it can also be 768
-    /// or 4096 samples.
+    /// or 4096 samples. AAC LD gives 512 or 480 samples. AAC ELD does the same, or gives twice as many
+    /// if it has high frequencies.
     ///
     /// Not every stream says at the start that it is HE-AAC. The number of samples, the sample
     /// rate and the number of channels can then change with the first packets.
@@ -109,11 +119,13 @@ impl Decoder {
     }
 
     fn decode_block(&mut self, bits: &mut BitReader) -> Result<Frame> {
-        let result = self.decode_elements(bits);
+        let result = match self.config.profile {
+            Profile::LowDelay | Profile::EnhancedLowDelay => self.decode_low_delay(bits),
+            _ => self.decode_elements(bits),
+        };
         if result.is_err() {
             // What is left from the block before does not fit to the one after.
-            let history = self.config.profile == Profile::LongTerm;
-            self.overlaps.fill(Overlap::new(BLOCK, history));
+            self.overlaps.fill(self.filterbank.overlap(self.config.profile.history()));
             self.coupling_overlaps.clear();
             self.predictors.clear();
         }
@@ -151,18 +163,8 @@ impl Decoder {
                 }
                 1 => {
                     let tag = bits.bits(4)? as u8;
-                    let mut shared = None;
-                    if bits.flag()? {
-                        let arrangements = Arrangement::read_pair(bits, bands, profile)?;
-                        let mask = read_mask(bits, &arrangements[0])?;
-                        shared = Some((arrangements, mask));
-                    }
-                    let arrangements = shared.as_ref().map(|(arrangements, _)| arrangements);
-                    let mut read = |side: usize| {
-                        Channel::read(bits, bands, profile, arrangements.map(|a| &a[side]))
-                    };
-                    let (mut left, mut right) = (read(0)?, read(1)?);
-                    let mask = shared.as_ref().map(|(_, mask)| mask.as_slice());
+                    let (mut left, mut right, mask) = read_pair(bits, bands, profile)?;
+                    let mask = mask.as_deref();
                     if let Some(mask) = mask {
                         split_middle(&mut left, &mut right, mask);
                     }
@@ -206,8 +208,8 @@ impl Decoder {
                         if !channels.is_empty() {
                             return Err(DecodeError::Invalid("the layout comes after the sound"));
                         }
-                        let history = profile == Profile::LongTerm;
-                        self.overlaps = vec![Overlap::new(BLOCK, history); layout.channels()];
+                        let overlap = self.filterbank.overlap(profile.history());
+                        self.overlaps = vec![overlap; layout.channels()];
                         if let Some(extended) = &mut self.extended {
                             extended.highs.clear();
                         }
@@ -227,9 +229,9 @@ impl Decoder {
                     if let (13 | 14, Some((position, count))) = (kind, last.take()) {
                         if self.config.highs != HighsConfig::Missing {
                             let rate = self.config.sample_rate;
-                            let extended = self
-                                .extended
-                                .get_or_insert_with(|| Extended::new(rate, BANDS, false));
+                            let extended = self.extended.get_or_insert_with(|| {
+                                Extended::new(rate, BANDS, false, Form::DOUBLE)
+                            });
                             extended.read(position, count, content, kind == 14);
                         }
                     }
@@ -239,6 +241,36 @@ impl Decoder {
         }
         bits.align();
         self.finish(channels, couplings)
+    }
+
+    /// Does the same for AAC LD and AAC ELD. The elements have the order of the layout.
+    fn decode_low_delay(&mut self, bits: &mut BitReader) -> Result<Frame> {
+        let bands = bands(self.config.rate_index, self.config.block);
+        let profile = self.config.profile;
+        let layout = self.config.layout.as_ref();
+        let mut channels = Slots::new(layout);
+        for element in layout.iter().flat_map(|layout| &layout.elements) {
+            let tag = match profile {
+                Profile::LowDelay => bits.bits(4)? as u8,
+                _ => element.tag.unwrap_or(0),
+            };
+            if element.kind == ElementKind::Pair {
+                let (mut left, mut right, mask) = read_pair(bits, bands, profile)?;
+                if let Some(mask) = &mask {
+                    split_middle(&mut left, &mut right, mask);
+                }
+                join(&mut left, &mut right, mask.as_deref(), &mut self.noise);
+                channels.add_pair(tag, left, right)?;
+            } else {
+                let mut channel = Channel::read(bits, bands, profile, None)?;
+                add_noise(&mut channel, &mut self.noise);
+                channels.add_single(element.kind, tag, channel)?;
+            }
+        }
+        if let Some(extended) = &mut self.extended {
+            extended.read_low_delay(&channels, bits, &self.config.highs);
+        }
+        self.finish(channels, Vec::new())
     }
 
     /// Makes the sound from the spectra.
@@ -252,10 +284,9 @@ impl Decoder {
         for coupling in &mut couplings {
             let channel = &mut coupling.channel;
             if coupling.stage == Stage::Samples {
-                let history = self.config.profile == Profile::LongTerm;
-                let new = || Overlap::new(BLOCK, history);
+                let new = || self.filterbank.overlap(self.config.profile.history());
                 let overlap = self.coupling_overlaps.entry(coupling.tag).or_insert_with(new);
-                add_earlier_sound(&self.filterbank, channel, overlap);
+                add_earlier_sound(&self.filterbank, channel, overlap, self.config.profile);
             }
             if let Some(shaping) = &channel.shaping {
                 shaping.apply(&mut channel.spectrum);
@@ -296,7 +327,7 @@ impl Decoder {
                     for (coupling, target, _) in added(Stage::BeforeShaping, place) {
                         coupling.add_to_spectrum(target, &mut channel.spectrum);
                     }
-                    add_earlier_sound(&self.filterbank, channel, overlap);
+                    add_earlier_sound(&self.filterbank, channel, overlap, self.config.profile);
                     if let Some(shaping) = &channel.shaping {
                         shaping.apply(&mut channel.spectrum);
                     }
@@ -344,10 +375,51 @@ impl Decoder {
     }
 }
 
+/// Reads the channels of a pair. If they have the same arrangement, it also gives the bands in which
+/// they depend on each other.
+fn read_pair(
+    bits: &mut BitReader,
+    bands: &'static Bands,
+    profile: Profile,
+) -> Result<(Channel, Channel, Option<Vec<bool>>)> {
+    // The arrangement is always shared in AAC ELD.
+    if profile != Profile::EnhancedLowDelay && !bits.flag()? {
+        let mut read = || Channel::read(bits, bands, profile, None);
+        return Ok((read()?, read()?, None));
+    }
+    let (mut left, predicted) = Arrangement::read_shared(bits, bands, profile)?;
+    let mut right = left.clone();
+    // In AAC LD, the prediction of each channel is right in front of it.
+    let apart = predicted && profile == Profile::LowDelay;
+    if predicted && !apart {
+        left.prediction = Prediction::read(bits, profile, left.bands)?;
+        right.prediction = match profile {
+            Profile::LongTerm => Prediction::read(bits, profile, right.bands)?,
+            _ => left.prediction,
+        };
+    }
+    let mask = read_mask(bits, &left)?;
+    let mut read = |mut arrangement: Arrangement| {
+        if apart {
+            arrangement.prediction = Prediction::read(bits, profile, arrangement.bands)?;
+        }
+        Channel::read(bits, bands, profile, Some(&arrangement))
+    };
+    Ok((read(left)?, read(right)?, Some(mask)))
+}
+
 /// Adds what AAC LTP predicts for a channel, before its noise shaping.
-fn add_earlier_sound(filterbank: &Filterbank, channel: &mut Channel, overlap: &Overlap) {
+fn add_earlier_sound(
+    filterbank: &Filterbank,
+    channel: &mut Channel,
+    overlap: &mut Overlap,
+    profile: Profile,
+) {
     let Prediction::Sound { lag, factor, used } = channel.arrangement.prediction else { return };
     let Arrangement { sequence, shape, .. } = channel.arrangement;
+    overlap.lag = lag.unwrap_or(overlap.lag);
+    // In AAC LD the lag starts at the last complete block.
+    let lag = overlap.lag + if profile == Profile::LowDelay { filterbank.block() } else { 0 };
     let mut predicted = filterbank.predict(lag, factor, sequence, shape, overlap);
     // The coefficients are stored without the effect of the filters.
     if let Some(shaping) = &channel.shaping {
@@ -359,6 +431,7 @@ fn add_earlier_sound(filterbank: &Filterbank, channel: &mut Channel, overlap: &O
 /// The parts for HE-AAC.
 struct Extended {
     core_rate: u32,
+    form: Form,
     /// How many subbands the output has.
     bands: usize,
     filters: Subbands,
@@ -369,12 +442,16 @@ struct Extended {
 }
 
 impl Extended {
-    fn new(core_rate: u32, bands: usize, stereo: bool) -> Self {
+    fn new(core_rate: u32, bands: usize, stereo: bool, form: Form) -> Self {
         Extended {
             core_rate,
+            form,
             bands,
-            filters: Subbands::new(LOW_BANDS),
-            space: Space::new(Form::DOUBLE),
+            filters: match form.low_delay() {
+                true => Subbands::low_delay(),
+                false => Subbands::new(LOW_BANDS),
+            },
+            space: Space::new(form),
             highs: BTreeMap::new(),
             stereo: stereo.then(|| (Parametric::new(), JoinHistory::new(bands))),
         }
@@ -386,7 +463,7 @@ impl Extended {
 
     /// The state of an element with at least so many channels.
     fn element(&mut self, position: usize, channels: usize) -> &mut Highs {
-        let new = || Highs::new(channels, 2 * self.core_rate, self.bands, Form::DOUBLE);
+        let new = || Highs::new(channels, 2 * self.core_rate, self.bands, self.form);
         let highs = self.highs.entry(position).or_insert_with(new);
         if highs.channels() < channels {
             *highs = new();
@@ -396,14 +473,32 @@ impl Extended {
 
     /// Reads the data for an element. If they are damaged, the low frequencies are still good, so
     /// the packet only has those.
-    fn read(&mut self, position: usize, channels: usize, bits: BitReader, checksum: bool) {
+    fn read(&mut self, position: usize, channels: usize, mut bits: BitReader, checksum: bool) {
         let highs = self.element(position, channels);
-        if let Ok(Some(mut bits)) = highs.read(bits, channels, checksum) {
+        if let Ok(Some(mut bits)) = highs.read(&mut bits, channels, checksum) {
             let bands = self.bands;
             let (stereo, _) =
                 self.stereo.get_or_insert_with(|| (Parametric::new(), JoinHistory::new(bands)));
             // Without good data the stereo image stays as it is.
             let _ = stereo.read(&mut bits);
+        }
+    }
+
+    /// Reads the data for all elements of a packet of AAC ELD.
+    fn read_low_delay(&mut self, slots: &Slots, bits: &mut BitReader, config: &HighsConfig) {
+        let HighsConfig::LowDelay { checksum, headers, .. } = config else { return };
+        self.clear();
+        let all = slots.elements.iter().filter(|element| element.0 != ElementKind::LowFrequency);
+        for (&(kind, _, position), &header) in all.zip(headers) {
+            let channels = if kind == ElementKind::Pair { 2 } else { 1 };
+            let is_new = !self.highs.contains_key(&position);
+            let highs = self.element(position, channels);
+            // Without a good header there are only low frequencies. The packets can have another.
+            let _ = if is_new { highs.change_header(header) } else { Ok(()) };
+            if highs.read(bits, channels, *checksum).is_err() {
+                // It is not known where the next element starts.
+                break;
+            }
         }
     }
 
@@ -420,7 +515,7 @@ impl Extended {
         self.element(position - side, side + 1);
         let highs = self.highs.get_mut(&(position - side)).expect("the element was just made");
         highs.split(side, &self.filters, samples, &mut self.space);
-        let mut left = vec![0.0; COLUMNS * bands];
+        let mut left = vec![0.0; self.form.columns() * bands];
         let columns = &self.space.columns;
         match &mut self.stereo {
             Some((stereo, history)) if only_one => {
